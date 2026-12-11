@@ -18,6 +18,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use apache_avro::{Codec, Schema, types::Value};
 use dotenvy::dotenv;
 use futures_util::{Sink, SinkExt, StreamExt, future::try_join_all};
+use monte_core::Side;
+use monte_venues::{aster, binance};
 use serde::{Deserialize, de};
 #[cfg(test)]
 use serde_json::Value as JsonValue;
