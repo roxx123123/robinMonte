@@ -14,8 +14,6 @@ use crate::recorder_common::{
 };
 use crate::recorder_websocket::{ReadyFrames, connect_websocket};
 use crate::rotating_writer::{RotatingAvroWriter, RotatingWriterSpec};
-use monte_core::Side;
-use monte_venues::binance;
 use anyhow::{Context, Result, anyhow, bail};
 use apache_avro::{Codec, Schema, types::Value};
 use dotenvy::dotenv;
@@ -54,6 +52,7 @@ const DEPTH_FIELDS: &[&str] = &[
 ];
 /// Every field the spot and USD-M trade streams send, archived or dropped.
 const TRADE_FIELDS: &[&str] = &["e", "E", "T", "s", "t", "p", "q", "m", "M", "X", "st"];
+const ASTER_TRADE_FIELDS: &[&str] = &["e", "E", "T", "s", "a", "p", "q", "m", "f", "l"];
 /// Client WebSocket ping cadence. Binance answers client pings with a pong,
 /// so a silent connection fails within [`SILENCE_LIMIT`] instead of hanging
 /// indefinitely on a black-holed TCP socket.
@@ -62,7 +61,7 @@ const HEARTBEAT_PERIOD: Duration = Duration::from_secs(20);
 /// supervisor restarts a half-open connection.
 const SILENCE_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 60 });
 
-mod book_sync;
+pub(crate) mod book_sync;
 mod config;
 mod depth_snapshot;
 mod diff_book;
@@ -70,10 +69,43 @@ mod diff_book;
 use config::{BinanceCategory, BookStream, Config, MarketConfig, market_streams};
 use diff_book::{DiffBook, SnapshotFetcher, SnapshotResult};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecorderVenue {
+    Binance,
+    Aster,
+}
+
+impl RecorderVenue {
+    fn instrument_prefix(self) -> &'static str {
+        match self {
+            Self::Binance => binance::VENUE,
+            Self::Aster => aster::VENUE,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Binance => "Binance",
+            Self::Aster => "Aster",
+        }
+    }
+
+    fn archive_name(self) -> &'static str {
+        match self {
+            Self::Binance => "binance",
+            Self::Aster => "aster",
+        }
+    }
+}
+
 pub async fn run_from_env() -> Result<()> {
+    run_recorder(RecorderVenue::Binance).await
+}
+
+pub(crate) async fn run_recorder(venue: RecorderVenue) -> Result<()> {
     dotenv().ok();
 
-    let config = Config::from_env().await?;
+    let config = Config::for_venue(venue).await?;
     // One writer per venue tree, or per category of it; a backfill uses its
     // own staging root. Claimed here rather than in `Config::from_env`, which
     // the config watcher re-runs: a second claim opens a second descriptor and
@@ -92,6 +124,7 @@ pub async fn run_from_env() -> Result<()> {
 }
 
 struct CategoryApp {
+    venue: RecorderVenue,
     category: BinanceCategory,
     ws_url: String,
     base_ws_url: String,
@@ -118,11 +151,15 @@ struct CategoryApp {
 
 impl CategoryApp {
     fn from_config(config: Config, schema: &'static Schema) -> Result<Vec<Self>> {
+        let venue = config.venue;
         let lookback_ns = config.initial_lookback.as_nanos().min(i64::MAX as u128) as i64;
         let recording_start_ns = now_timestamp_ns()?;
         let min_event_timestamp_ns = recording_start_ns.saturating_sub(lookback_ns);
-        let publisher = BestEffortNatsPublisher::from_env("binance-market-data-writer");
-        let publisher_session_id = new_publisher_session_id("binance");
+        let publisher = BestEffortNatsPublisher::from_env(&format!(
+            "{}-market-data-writer",
+            venue.archive_name()
+        ));
+        let publisher_session_id = new_publisher_session_id(venue.archive_name());
         let mut apps = Vec::new();
         let http = depth_snapshot::http_client()?;
         for category in [BinanceCategory::Spot, BinanceCategory::Usdm] {
@@ -137,13 +174,14 @@ impl CategoryApp {
                             live: LiveBatcher::new(
                                 publisher.clone(),
                                 LiveEnvelopeHeader::for_market(
-                                    binance::VENUE,
+                                    venue.instrument_prefix(),
                                     &market.instrument_symbol,
                                     Some(market.category.as_str()),
                                     &publisher_session_id,
                                 ),
                             ),
                             writer: new_background(
+                                venue,
                                 schema,
                                 config.avro_codec.codec(),
                                 config.data_dir.clone(),
@@ -168,6 +206,7 @@ impl CategoryApp {
             let ws_url = config.ws_url_for(category, markets.keys())?;
             let (snapshot_sender, snapshot_results) = unbounded_channel();
             apps.push(Self {
+                venue,
                 category,
                 ws_url,
                 base_ws_url: config.base_ws_url(category).to_string(),
@@ -179,6 +218,7 @@ impl CategoryApp {
                 markets,
                 diff_books,
                 fetcher: SnapshotFetcher::new(
+                    venue,
                     http.clone(),
                     config.rest_url(category).to_string(),
                     category,
@@ -194,7 +234,7 @@ impl CategoryApp {
             });
         }
         if apps.is_empty() {
-            bail!("the recorded instruments list no Binance market");
+            bail!("the recorded instruments list no {} market", venue.label());
         }
         Ok(apps)
     }
@@ -226,14 +266,17 @@ impl CategoryApp {
             .take()
             .context("Binance snapshot results already taken")?;
         // Editing the recorded instruments file adds its new markets.
-        let mut config_refresh =
-            spawn_config_watcher(&[RECORDED_INSTRUMENTS_ENV], Config::from_env)?;
+        let venue = self.venue;
+        let mut config_refresh = spawn_config_watcher(&[RECORDED_INSTRUMENTS_ENV], move || {
+            Config::for_venue(venue)
+        })?;
         loop {
             tokio::select! {
                 _ = rotate_tick.tick() => {
                     if last_message.elapsed() > SILENCE_LIMIT {
                         bail!(
-                            "Binance {} websocket silent for {:?}",
+                            "{} {} websocket silent for {:?}",
+                            venue.label(),
                             self.category.as_str(),
                             last_message.elapsed()
                         );
@@ -277,7 +320,7 @@ impl CategoryApp {
                     loop {
                         let (message, received_timestamp_ns) = frame;
                         let Some(message) = message else {
-                            bail!("Binance websocket closed for {}", self.category.as_str());
+                            bail!("{} websocket closed for {}", venue.label(), self.category.as_str());
                         };
                         last_message = Instant::now();
                         match message.context("Binance websocket error")? {
@@ -291,7 +334,8 @@ impl CategoryApp {
                                 ws.send(Message::Pong(payload)).await.context("failed to send Binance pong")?;
                             }
                             Message::Close(frame) => bail!(
-                                "Binance {} websocket closed by the venue: {frame:?}",
+                                "{} {} websocket closed by the venue: {frame:?}",
+                                venue.label(),
                                 self.category.as_str()
                             ),
                             Message::Pong(_) | Message::Frame(_) => {}
@@ -372,13 +416,14 @@ impl CategoryApp {
                 live: LiveBatcher::new(
                     self.publisher.clone(),
                     LiveEnvelopeHeader::for_market(
-                        binance::VENUE,
+                        self.venue.instrument_prefix(),
                         &market.instrument_symbol,
                         Some(market.category.as_str()),
                         &self.publisher_session_id,
                     ),
                 ),
                 writer: new_background(
+                    self.venue,
                     self.schema,
                     config.avro_codec.codec(),
                     config.data_dir.clone(),
@@ -396,6 +441,7 @@ impl CategoryApp {
 
     fn market_streams(&self, symbol: &str) -> Vec<String> {
         market_streams(
+            self.venue,
             self.book_stream,
             self.depth_levels,
             &self.depth_interval,
@@ -430,8 +476,21 @@ impl CategoryApp {
     }
 
     fn handle_text(&mut self, text: &str, received_timestamp_ns: i64) -> Result<()> {
-        let envelope: WsCombinedEnvelope = serde_json::from_str(text)
-            .with_context(|| format!("bad Binance websocket message {text}"))?;
+        let envelope: WsCombinedEnvelope = match serde_json::from_str(text) {
+            Ok(envelope) => envelope,
+            Err(error) if self.venue == RecorderVenue::Aster => {
+                let reply: serde_json::Value = serde_json::from_str(text)?;
+                if reply.get("result").is_some_and(serde_json::Value::is_null)
+                    && reply.get("id").is_some()
+                {
+                    return Ok(());
+                }
+                return Err(error).with_context(|| format!("bad Aster websocket message {text}"));
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("bad Binance websocket message {text}"));
+            }
+        };
         let stream = envelope.stream.to_ascii_lowercase();
         // Fields are checked after the message is published: a scan of a
         // large diff costs about as much as decoding it.
@@ -439,9 +498,15 @@ impl CategoryApp {
             let result = self.handle_depth(stream, envelope.data.get(), received_timestamp_ns);
             self.warn_unknown_fields("depth", envelope.data, DEPTH_FIELDS);
             result
-        } else if stream.contains("@trade") {
+        } else if stream.contains("@trade")
+            || (self.venue == RecorderVenue::Aster && stream.ends_with("@aggtrade"))
+        {
             let result = self.handle_trade(envelope.data.get(), received_timestamp_ns);
-            self.warn_unknown_fields("trade", envelope.data, TRADE_FIELDS);
+            let known = match self.venue {
+                RecorderVenue::Binance => TRADE_FIELDS,
+                RecorderVenue::Aster => ASTER_TRADE_FIELDS,
+            };
+            self.warn_unknown_fields("trade", envelope.data, known);
             result
         } else {
             Ok(())
@@ -459,7 +524,8 @@ impl CategoryApp {
                 .insert(format!("{}/{stream}/{name}", self.category.as_str()))
             {
                 eprintln!(
-                    "Binance {} {stream} stream sent unknown field {name}",
+                    "{} {} {stream} stream sent unknown field {name}",
+                    self.venue.label(),
                     self.category.as_str()
                 );
             }
@@ -550,6 +616,7 @@ impl CategoryApp {
                     buyer_is_maker: trade.buyer_is_maker,
                     trade_type: trade.trade_type,
                     ignore: trade.ignore,
+                    trade_range: trade.first_trade_id.zip(trade.last_trade_id),
                 },
             },
         })
@@ -673,6 +740,7 @@ struct BinanceTradeExtra {
     trade_type: Option<String>,
     /// Spot `M`; `None` on USD-M, which does not send it.
     ignore: Option<bool>,
+    trade_range: Option<(i64, i64)>,
 }
 
 impl TradeExtra for BinanceTradeExtra {
@@ -689,6 +757,14 @@ impl TradeExtra for BinanceTradeExtra {
             (
                 "ignore".to_string(),
                 optional_value(self.ignore.map(Value::Boolean)),
+            ),
+            (
+                "firstTradeId".to_string(),
+                optional_long_value(self.trade_range.map(|range| range.0)),
+            ),
+            (
+                "lastTradeId".to_string(),
+                optional_long_value(self.trade_range.map(|range| range.1)),
             ),
         ]
     }
@@ -734,8 +810,12 @@ struct WsTrade {
     symbol: String,
     #[serde(rename = "E", default)]
     event_time_ms: Option<i64>,
-    #[serde(rename = "t")]
+    #[serde(rename = "t", alias = "a")]
     trade_id: i64,
+    #[serde(rename = "f", default)]
+    first_trade_id: Option<i64>,
+    #[serde(rename = "l", default)]
+    last_trade_id: Option<i64>,
     #[serde(rename = "p")]
     price: String,
     #[serde(rename = "q")]
@@ -758,6 +838,7 @@ struct WsTrade {
 
 /// One background rotating writer for a Binance market.
 fn new_background(
+    venue: RecorderVenue,
     schema: &'static Schema,
     codec: Codec,
     data_dir: PathBuf,
@@ -766,7 +847,10 @@ fn new_background(
     segment_duration: Option<Duration>,
 ) -> Result<BackgroundAvroWriter> {
     RotatingAvroWriter::spawn(
-        "binance-avro-writer",
+        match venue {
+            RecorderVenue::Binance => "binance-avro-writer",
+            RecorderVenue::Aster => "aster-avro-writer",
+        },
         RotatingWriterSpec {
             schema,
             codec,
@@ -774,12 +858,12 @@ fn new_background(
             market_dir: market.symbol.clone(),
             metadata: vec![
                 ("dataset_kind".to_string(), "events".to_string()),
-                ("exchange".to_string(), "binance".to_string()),
+                ("exchange".to_string(), venue.archive_name().to_string()),
                 ("category".to_string(), market.category.as_str().to_string()),
                 ("symbol".to_string(), market.symbol.clone()),
                 (
                     "instrument".to_string(),
-                    format!("{}.{}", binance::VENUE, market.instrument_symbol),
+                    format!("{}.{}", venue.instrument_prefix(), market.instrument_symbol),
                 ),
                 (
                     "market_definition".to_string(),
@@ -789,7 +873,7 @@ fn new_background(
             ],
             recording_start_ns,
             segment_duration,
-            label: "Binance",
+            label: venue.label(),
         },
     )
 }
@@ -933,6 +1017,7 @@ mod tests {
                         buyer_is_maker: true,
                         trade_type: Some("MARKET".to_string()),
                         ignore: None,
+                        trade_range: None,
                     },
                 },
             },
@@ -956,6 +1041,7 @@ mod tests {
                         buyer_is_maker: false,
                         trade_type: Some("NA".to_string()),
                         ignore: None,
+                        trade_range: None,
                     },
                 },
             },
@@ -980,6 +1066,7 @@ mod tests {
                         buyer_is_maker: false,
                         trade_type: Some("INSURANCE_FUND".to_string()),
                         ignore: None,
+                        trade_range: None,
                     },
                 },
             },
@@ -1003,6 +1090,7 @@ mod tests {
                         buyer_is_maker: false,
                         trade_type: None,
                         ignore: Some(true),
+                        trade_range: None,
                     },
                 },
             },
@@ -1018,6 +1106,7 @@ mod tests {
             buyer_is_maker: trade.buyer_is_maker,
             trade_type: trade.trade_type,
             ignore: trade.ignore,
+            trade_range: trade.first_trade_id.zip(trade.last_trade_id),
         }
     }
 

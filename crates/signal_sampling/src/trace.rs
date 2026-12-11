@@ -614,6 +614,7 @@ pub(crate) fn packet_instruments(packet: &MarketDataPacket) -> Vec<String> {
 fn trace_source_exchange(exchange: &SourceExchange) -> String {
     match exchange {
         SourceExchange::Binance => "BINANCE".to_owned(),
+        SourceExchange::Aster => "ASTER".to_owned(),
         SourceExchange::Bitget => "BITGET".to_owned(),
         SourceExchange::Bybit => "BYBIT".to_owned(),
         SourceExchange::Cdc => "CDC".to_owned(),

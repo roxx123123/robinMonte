@@ -87,6 +87,15 @@ impl BinanceHistoricalSource {
 /// segment header or, for segments recorded before the header existed, its
 /// sidecar.
 fn market_dir(market_data_root: &Path, instrument: &InstrumentId) -> Result<PathBuf> {
+    if instrument.as_str().starts_with("ASTER.") {
+        return find_market_dir(
+            market_data_root,
+            "aster",
+            &["usdm"],
+            "Aster",
+            instrument.as_str(),
+        );
+    }
     find_market_dir(
         market_data_root,
         "binance",

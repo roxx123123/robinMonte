@@ -70,6 +70,7 @@ impl QueueModel {
             | SourceExchange::Kucoin
             | SourceExchange::Upbit
             | SourceExchange::DatabentoMbo(_)
+            | SourceExchange::Aster
             | SourceExchange::Other(_) => None,
         }
     }

@@ -51,6 +51,7 @@ impl BookSnapshot {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SourceExchange {
     Binance,
+    Aster,
     Bitget,
     Bybit,
     Cdc,
@@ -103,6 +104,7 @@ impl SourceExchange {
     pub fn from_instrument(instrument: &InstrumentId) -> Self {
         match instrument.as_str().split_once('.') {
             Some(("BINANCE", _)) => Self::Binance,
+            Some(("ASTER", _)) => Self::Aster,
             Some(("BITGET", _)) => Self::Bitget,
             Some(("BYBIT", _)) => Self::Bybit,
             Some(("CDC", _)) => Self::Cdc,
@@ -138,6 +140,7 @@ impl SourceExchange {
                 true
             }
             Self::Binance
+            | Self::Aster
             | Self::Bitget
             | Self::Bybit
             | Self::Cdc
@@ -167,6 +170,7 @@ impl SourceExchange {
             | Self::Crystal
             | Self::DatabentoMbo(_) => true,
             Self::Binance
+            | Self::Aster
             | Self::Bitget
             | Self::Bybit
             | Self::Cdc
@@ -198,6 +202,7 @@ impl SourceExchange {
     pub fn caps_book_depth(&self) -> bool {
         match self {
             Self::Binance
+            | Self::Aster
             | Self::Bitget
             | Self::Bybit
             | Self::Cdc
@@ -254,6 +259,7 @@ impl SourceExchange {
     pub fn feed_waits_for_a_snapshot(&self) -> bool {
         match self {
             Self::Binance
+            | Self::Aster
             | Self::Bitget
             | Self::Cdc
             | Self::Gate
@@ -290,7 +296,8 @@ impl SourceExchange {
             | Self::Kraken
             | Self::Lighter
             | Self::Okx => true,
-            Self::Coinbase
+            Self::Aster
+            | Self::Coinbase
             | Self::Gate
             | Self::Hyperliquid
             | Self::Kucoin

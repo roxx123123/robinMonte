@@ -36,6 +36,7 @@ BUNDLE_DIR = "etc/recorded-instruments"
 # Every recorder: the keys each entry has, and the type of each key's value.
 NATIVE_ID_RECORDERS: dict[str, dict[str, type]] = {
     "hyperliquid_recorder": {"coin": str},
+    "aster_recorder": {"category": str, "symbol": str},
     "binance_recorder": {"category": str, "symbol": str},
     "bitget_recorder": {"category": str, "symbol": str},
     "bybit_recorder": {"category": str, "symbol": str},
@@ -73,6 +74,7 @@ NATIVE_ID_RECORDERS: dict[str, dict[str, type]] = {
 # KuCoin's ``spot`` / ``perp``, Bybit's ``linear``, and an OKX instrument ID's
 # ``-SWAP`` suffix.
 _NATIVE_CATEGORY = {
+    "aster_recorder": lambda entry: entry["category"],
     "binance_recorder": lambda entry: entry["category"],
     "bitget_recorder": lambda entry: entry["category"],
     "bybit_recorder": lambda entry: "perp" if entry["category"] == "linear" else entry["category"],

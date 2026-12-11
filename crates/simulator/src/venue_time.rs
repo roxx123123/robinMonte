@@ -14,6 +14,8 @@ use std::collections::BTreeMap;
 /// their recent recordings show a steady delay that grows in bursts.
 ///
 /// Not the others:
+/// - **Aster:** venue time is recorded. A market is only enabled after its
+///   book and aggregate-trade clocks have been characterized over longer recordings.
 /// - **Binance spot:** its 20-level partial book carries no venue time.
 /// - **CDC:** deferred until multi-hour recordings characterize clock stability.
 /// - **Coinbase:** its book's venue time is a steady delay before receipt,
@@ -45,7 +47,8 @@ pub fn supports_venue_time(instrument: &InstrumentId) -> bool {
             .as_str()
             .split_once('.')
             .is_some_and(|(_, symbol)| is_perp_symbol(symbol)),
-        SourceExchange::Cdc
+        SourceExchange::Aster
+        | SourceExchange::Cdc
         | SourceExchange::Coinbase
         | SourceExchange::Gate
         | SourceExchange::Kraken

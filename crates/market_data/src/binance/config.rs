@@ -1,13 +1,13 @@
 //! Configuration for the Binance market-data recorder.
 
-use super::depth_snapshot;
+use super::{RecorderVenue, depth_snapshot};
 use crate::recorded_instruments::load_recorded;
 use crate::recorder_common::{
     AvroCodecChoice, env_var_any, initial_lookback_env, market_data_root_env,
     parse_segment_duration_env, run_seconds_env,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use monte_venues::binance;
+use monte_venues::{aster, binance};
 use std::{env, path::PathBuf};
 use tokio::time::Duration;
 
@@ -40,6 +40,7 @@ impl BookStream {
 
 #[derive(Clone)]
 pub(super) struct Config {
+    pub(super) venue: RecorderVenue,
     pub(super) spot_ws_url: String,
     pub(super) usdm_ws_url: String,
     pub(super) data_dir: PathBuf,
@@ -62,6 +63,13 @@ pub(super) struct Config {
 }
 
 impl Config {
+    pub(super) async fn for_venue(venue: RecorderVenue) -> Result<Self> {
+        match venue {
+            RecorderVenue::Binance => Self::from_env().await,
+            RecorderVenue::Aster => Self::aster_from_env().await,
+        }
+    }
+
     /// The recorder's settings, with the definition of every market its
     /// recorded instruments file lists, looked up on `exchangeInfo`. The
     /// config watcher re-runs this whenever that file changes.
@@ -117,6 +125,7 @@ impl Config {
             .map(MarketConfig::new)
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
+            venue: RecorderVenue::Binance,
             spot_ws_url,
             usdm_ws_url,
             data_dir,
@@ -135,6 +144,41 @@ impl Config {
         })
     }
 
+    async fn aster_from_env() -> Result<Self> {
+        crate::avro_files::require_segment_spool()?;
+        let venue = RecorderVenue::Aster;
+        let category = BinanceCategory::Usdm;
+        let recorded = recorded_markets(Some(category))?;
+        let usdm_rest_url =
+            env_var_any(&["ASTER_REST_URL"]).unwrap_or_else(|| aster::REST_URL.to_string());
+        let http = depth_snapshot::http_client()?;
+        let markets = aster::fetch_perp_definitions(&http, &usdm_rest_url, &recorded)
+            .await
+            .map_err(|error| anyhow!(error))?
+            .into_iter()
+            .map(MarketConfig::new)
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            venue,
+            spot_ws_url: String::new(),
+            usdm_ws_url: env_var_any(&["ASTER_WS_URL"])
+                .unwrap_or_else(|| "wss://fstream.asterdex.com".to_owned()),
+            data_dir: market_data_root_env().join("aster"),
+            run_seconds: run_seconds_env()?,
+            segment_duration: parse_segment_duration_env()?,
+            initial_lookback: initial_lookback_env()?,
+            avro_codec: AvroCodecChoice::from_env()?,
+            book_stream: BookStream::Diff,
+            depth_levels: DEFAULT_DEPTH_LEVELS,
+            depth_interval: DEFAULT_DEPTH_INTERVAL.to_owned(),
+            spot_rest_url: String::new(),
+            usdm_rest_url,
+            snapshot_limit: depth_snapshot::DEFAULT_SNAPSHOT_LIMIT,
+            category: Some(category),
+            markets,
+        })
+    }
+
     pub(super) fn ws_url_for<'a>(
         &self,
         category: BinanceCategory,
@@ -144,6 +188,7 @@ impl Config {
             .into_iter()
             .flat_map(|symbol| {
                 market_streams(
+                    self.venue,
                     self.book_stream,
                     self.depth_levels,
                     &self.depth_interval,
@@ -178,6 +223,7 @@ impl Config {
 
 /// The streams one market subscribes to.
 pub(super) fn market_streams(
+    venue: RecorderVenue,
     book_stream: BookStream,
     depth_levels: u16,
     depth_interval: &str,
@@ -188,7 +234,11 @@ pub(super) fn market_streams(
         BookStream::Diff => format!("{symbol}@depth@{depth_interval}"),
         BookStream::Partial => format!("{symbol}@depth{depth_levels}@{depth_interval}"),
     };
-    vec![book, format!("{symbol}@trade")]
+    let trade = match venue {
+        RecorderVenue::Binance => "trade",
+        RecorderVenue::Aster => "aggTrade",
+    };
+    vec![book, format!("{symbol}@{trade}")]
 }
 
 /// The entries of the recorded instruments file: category and symbol, each

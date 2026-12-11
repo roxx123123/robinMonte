@@ -169,6 +169,18 @@
               "type": ["null", "boolean"],
               "default": null,
               "doc": "Spot `M`, which Binance documents as \"Ignore\". Observed always true."
+            },
+            {
+              "name": "firstTradeId",
+              "type": ["null", "long"],
+              "default": null,
+              "doc": "Aster aggregate trade's first underlying trade ID (`f`)."
+            },
+            {
+              "name": "lastTradeId",
+              "type": ["null", "long"],
+              "default": null,
+              "doc": "Aster aggregate trade's last underlying trade ID (`l`)."
             }
           ]
         }

@@ -36,6 +36,7 @@ struct MetadataFile {
 /// divisor of `10^base_decimals`), and Perpl by the perpetual's lot decimals,
 /// which count the asset.
 const BASE_UNIT_VENUES: &[&str] = &[
+    "ASTER",
     monte_venues::hyperliquid::VENUE,
     monte_venues::binance::VENUE,
     monte_venues::bitget::VENUE,

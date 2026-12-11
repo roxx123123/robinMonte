@@ -22,8 +22,8 @@ use super::book_sync::{BookSync, DepthDiff, DepthSequencing, DiffOutcome, Snapsh
 use super::depth_snapshot::{self, DepthSnapshot, FIRST_RETRY_DELAY, MAX_RETRY_DELAY};
 use crate::local_book::LocalBook;
 use super::{
-    BinanceCategory, BinanceEvent, BinancePayload, BookStream, CategoryApp, VENUE, WsDepth,
-    levels_from_ws,
+    BinanceCategory, BinanceEvent, BinancePayload, BookStream, CategoryApp, RecorderVenue, VENUE,
+    WsDepth, levels_from_ws,
 };
 use crate::level_events::{Level, LevelChange};
 use crate::recorder_common::{next_image_ns, now_timestamp_ns, timestamp_ms_to_ns};
@@ -82,6 +82,7 @@ pub(super) struct SnapshotResult {
 /// Fetches REST snapshots off the websocket loop, sending each back as a
 /// [`SnapshotResult`].
 pub(super) struct SnapshotFetcher {
+    venue: RecorderVenue,
     http: reqwest::Client,
     base_url: String,
     category: BinanceCategory,
@@ -91,6 +92,7 @@ pub(super) struct SnapshotFetcher {
 
 impl SnapshotFetcher {
     pub(super) fn new(
+        venue: RecorderVenue,
         http: reqwest::Client,
         base_url: String,
         category: BinanceCategory,
@@ -98,6 +100,7 @@ impl SnapshotFetcher {
         results: UnboundedSender<SnapshotResult>,
     ) -> Self {
         Self {
+            venue,
             http,
             base_url,
             category,
@@ -107,13 +110,15 @@ impl SnapshotFetcher {
     }
 
     fn spawn(&self, symbol: String) {
+        let venue = self.venue;
         let http = self.http.clone();
         let base_url = self.base_url.clone();
         let category = self.category;
         let limit = self.limit;
         let results = self.results.clone();
         tokio::spawn(async move {
-            let snapshot = depth_snapshot::fetch(&http, &base_url, category, &symbol, limit).await;
+            let snapshot =
+                depth_snapshot::fetch(venue, &http, &base_url, category, &symbol, limit).await;
             // The loop has stopped if nobody receives it.
             let _ = results.send(SnapshotResult { symbol, snapshot });
         });

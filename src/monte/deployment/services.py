@@ -353,6 +353,12 @@ def validate_deployment(
         seen_units.add(service.unit_name)
 
         category_recorder = CATEGORY_RECORDERS.get(service.binary)
+        if service.binary == "aster_recorder":
+            errors.extend(
+                native_category_errors(
+                    service.name, service.binary, service.instruments, "perp"
+                )
+            )
         if category_recorder is not None:
             category = (service.extra_env or {})[category_recorder[0]]
             category_key = category

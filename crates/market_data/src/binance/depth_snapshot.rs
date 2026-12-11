@@ -1,7 +1,7 @@
 //! REST depth snapshots that seed a diff-depth book: spot `/api/v3/depth`,
 //! USD-M `/fapi/v1/depth`.
 
-use super::{BinanceCategory, VENUE, levels_from_ws};
+use super::{BinanceCategory, RecorderVenue, levels_from_ws};
 use crate::level_events::Level;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -48,15 +48,17 @@ pub(super) fn http_client() -> Result<reqwest::Client> {
 }
 
 pub(super) async fn fetch(
+    venue: RecorderVenue,
     client: &reqwest::Client,
     base_url: &str,
     category: BinanceCategory,
     symbol: &str,
     limit: u16,
 ) -> Result<DepthSnapshot> {
-    let path = match category {
-        BinanceCategory::Spot => "api/v3/depth",
-        BinanceCategory::Usdm => "fapi/v1/depth",
+    let path = match (venue, category) {
+        (RecorderVenue::Aster, _) => "fapi/v3/depth",
+        (RecorderVenue::Binance, BinanceCategory::Spot) => "api/v3/depth",
+        (RecorderVenue::Binance, BinanceCategory::Usdm) => "fapi/v1/depth",
     };
     let url = format!("{}/{path}", base_url.trim_end_matches('/'));
     let response = client
@@ -71,9 +73,12 @@ pub(super) async fn fetch(
         .await
         .with_context(|| format!("failed to read {url} for {symbol}"))?;
     if !status.is_success() {
-        bail!("{VENUE} depth snapshot for {symbol} failed with {status}: {body}");
+        bail!(
+            "{} depth snapshot for {symbol} failed with {status}: {body}",
+            venue.label()
+        );
     }
-    parse(&body).with_context(|| format!("bad {VENUE} depth snapshot for {symbol}"))
+    parse(&body).with_context(|| format!("bad {} depth snapshot for {symbol}", venue.label()))
 }
 
 fn parse(body: &str) -> Result<DepthSnapshot> {

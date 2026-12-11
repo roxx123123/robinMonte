@@ -680,7 +680,7 @@ impl HistoricalMarketDataReader {
                 #[cfg(feature = "profiling")]
                 profile.as_deref_mut(),
             ),
-            "BINANCE" => BinanceHistoricalSource.load_packets(
+            "ASTER" | "BINANCE" => BinanceHistoricalSource.load_packets(
                 &self.market_data_root,
                 instrument,
                 start_ns,

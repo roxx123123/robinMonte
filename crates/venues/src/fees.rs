@@ -36,6 +36,8 @@ pub fn default_fee_bps(instrument: &str) -> Option<FeeBps> {
     let (venue, symbol) = instrument.split_once('.')?;
     let perp = monte_core::is_perp_symbol(symbol);
     match venue {
+        // Aster market data is supported. Fees are not inferred from its recorded trades.
+        crate::aster::VENUE => None,
         // binance.com/en/fee/schedule (VIP 0) and the USDⓈ-M FAQ, 2026-11.
         binance::VENUE if perp => bps(2.0, 5.0),
         binance::VENUE => bps(10.0, 10.0),
