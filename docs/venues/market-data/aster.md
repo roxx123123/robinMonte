@@ -29,4 +29,11 @@ market writes 15-minute Avro segments under `aster/usdm/events/<symbol>/`.
 Restart the recorder to remove an instrument. New instruments can be added
 while it is running.
 
+Set `MARKET_DATA_RECORD_NATIVE_BBO=true` to also subscribe to `bookTicker`.
+The recorder saves each one-level snapshot under `aster/usdm/bbo/<symbol>/`
+and publishes it on the `bbo` NATS channel. Each row preserves the bid and
+ask prices and sizes, update ID `u`, venue transaction time `T`, venue publish
+time `E`, and socket receive time. Use `feed_replay --native-bbo` for this
+stream. The regular replay reads depth and trades from `events/`.
+
 [Aster Futures V3 WebSocket Market Data](https://asterdex.github.io/aster-api-website/futures-v3/websocket-market-streams/)

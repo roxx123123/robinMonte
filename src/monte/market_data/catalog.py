@@ -212,8 +212,8 @@ MARKET_DIR_LAYOUTS: dict[str, tuple[frozenset[str], int, int]] = {
     "upbit": (frozenset({"events"}), 1, 3),
     "arcx": (frozenset({"events", "snapshots"}), 2, 4),
     "bats": (frozenset({"events", "snapshots"}), 2, 4),
-    "aster": (frozenset({"events"}), 2, 4),
-    "binance": (frozenset({"events"}), 2, 4),
+    "aster": (frozenset({"events", "bbo"}), 2, 4),
+    "binance": (frozenset({"events", "bbo"}), 2, 4),
     "bitget": (frozenset({"events"}), 2, 4),
     "db": (frozenset({"events", "snapshots"}), 2, 4),
     "edgx": (frozenset({"events", "snapshots"}), 2, 4),
@@ -264,7 +264,8 @@ def classify_partition(
             f"{venue} market directory {'/'.join(prefix[:depth])} names {instrument}, "
             f"not a {venue} instrument"
         )
-    return _key(venue, symbol), stream
+    channel = "bbo" if stream == "bbo" else DEFAULT_CHANNEL
+    return PartitionKey(exchange=venue, instrument=symbol, channel=channel, date=""), stream
 
 
 def _sidecar_instrument(segment_path: Path | None) -> str | None:
@@ -376,10 +377,6 @@ def _arg_parser() -> argparse.ArgumentParser:
         help="skip active STARTNS.avro files that do not include an end timestamp",
     )
     return parser
-
-
-def _key(exchange: str, instrument: str) -> PartitionKey:
-    return PartitionKey(exchange=exchange, instrument=instrument, channel=DEFAULT_CHANNEL, date="")
 
 
 def _is_date_component(value: str, width: int) -> bool:

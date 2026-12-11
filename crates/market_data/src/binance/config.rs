@@ -49,6 +49,7 @@ pub(super) struct Config {
     pub(super) initial_lookback: Duration,
     pub(super) avro_codec: AvroCodecChoice,
     pub(super) book_stream: BookStream,
+    pub(super) record_bbo: bool,
     pub(super) depth_levels: u16,
     pub(super) depth_interval: String,
     pub(super) spot_rest_url: String,
@@ -134,6 +135,7 @@ impl Config {
             initial_lookback,
             avro_codec,
             book_stream,
+            record_bbo: record_bbo_from_env()?,
             depth_levels,
             depth_interval,
             spot_rest_url,
@@ -169,6 +171,7 @@ impl Config {
             initial_lookback: initial_lookback_env()?,
             avro_codec: AvroCodecChoice::from_env()?,
             book_stream: BookStream::Diff,
+            record_bbo: record_bbo_from_env()?,
             depth_levels: DEFAULT_DEPTH_LEVELS,
             depth_interval: DEFAULT_DEPTH_INTERVAL.to_owned(),
             spot_rest_url: String::new(),
@@ -190,6 +193,7 @@ impl Config {
                 market_streams(
                     self.venue,
                     self.book_stream,
+                    self.record_bbo && category == BinanceCategory::Usdm,
                     self.depth_levels,
                     &self.depth_interval,
                     symbol,
@@ -225,6 +229,7 @@ impl Config {
 pub(super) fn market_streams(
     venue: RecorderVenue,
     book_stream: BookStream,
+    record_bbo: bool,
     depth_levels: u16,
     depth_interval: &str,
     symbol: &str,
@@ -238,7 +243,19 @@ pub(super) fn market_streams(
         RecorderVenue::Binance => "trade",
         RecorderVenue::Aster => "aggTrade",
     };
-    vec![book, format!("{symbol}@{trade}")]
+    let mut streams = vec![book, format!("{symbol}@{trade}")];
+    if record_bbo {
+        streams.push(format!("{symbol}@bookTicker"));
+    }
+    streams
+}
+
+fn record_bbo_from_env() -> Result<bool> {
+    env_var_any(&["MARKET_DATA_RECORD_NATIVE_BBO"])
+        .map(|value| value.parse::<bool>())
+        .transpose()
+        .context("MARKET_DATA_RECORD_NATIVE_BBO must be true or false")
+        .map(|value| value.unwrap_or(false))
 }
 
 /// The entries of the recorded instruments file: category and symbol, each

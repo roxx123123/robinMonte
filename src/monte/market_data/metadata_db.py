@@ -858,7 +858,7 @@ def _partition_key_from_row(row: dict[str, str]) -> PartitionKey:
     return PartitionKey(
         exchange=exchange,
         instrument=instrument,
-        channel=DEFAULT_CHANNEL,
+        channel="bbo" if row.get("stream") == "bbo" else DEFAULT_CHANNEL,
         date=row["date"],
     )
 

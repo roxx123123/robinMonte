@@ -120,6 +120,7 @@ nanoseconds:
 | **Binance** perp — trades (`trade`) | `receivedTimestampNs` | `T` (trade execution time) | `E` (event/send time) |
 | **Aster** perp — book (`depth`) | `receivedTimestampNs` | `T` (transaction time; minute images use write time) | `E` (publish time; null on local images) |
 | **Aster** perp — trades (`aggTrade`) | `receivedTimestampNs` | `T` (trade execution time) | `E` (publish time) |
+| **Aster and Binance** perp — native BBO (`bookTicker`) | `receivedTimestampNs` | `T` (transaction time) | `E` (publish time) |
 | **Bitget** — book (`books50` / `books`) | `receivedTimestampNs` | `data[].ts` (ms; minute images use write time) | Envelope `ts` (ms; `null` on minute images) |
 | **Bitget** — trades (`publicTrade`) | `receivedTimestampNs` | `data[].T` (trade fill time, ms) | Envelope `ts` (ms) |
 | **Bybit** — book (`orderbook`) | `receivedTimestampNs` | `cts` (matching-engine time; falls back to `ts`; minute images use write time) | — (not archived separately) |

@@ -210,6 +210,7 @@ since, so counts and reach there are lower bounds.
 | `BINANCE_BOOK_STREAM` | `diff` |
 | `BINANCE_DEPTH_LEVELS` | `20` |
 | `BINANCE_DEPTH_INTERVAL` | `100ms` |
+| `MARKET_DATA_RECORD_NATIVE_BBO` | `false` |
 | `BINANCE_SPOT_REST_URL` | `https://api.binance.com` |
 | `BINANCE_USDM_REST_URL` | `https://fapi.binance.com` |
 | `BINANCE_DEPTH_SNAPSHOT_LIMIT` | `1000` |
@@ -221,6 +222,12 @@ since, so counts and reach there are lower bounds.
   `BINANCE_PERP_WS_URL` is an alias for `BINANCE_USDM_WS_URL`.
 
 ### Output
+
+On USD-M, `MARKET_DATA_RECORD_NATIVE_BBO=true` also records
+`<symbol>@bookTicker` as one-level snapshots under `binance/usdm/bbo/<symbol>/`
+and publishes them on the `bbo` NATS channel. Each row preserves `u`, `T`,
+`E`, socket receive time, and both top-level prices and quantities. Select
+this archive with `feed_replay --native-bbo`. Regular replay reads `events/`.
 
 ```text
 MARKET_DATA_ROOT/binance/<category>/events/<symbol>/YYYY/MM/DD/START_STOP.avro

@@ -12,6 +12,7 @@ pub(crate) struct Args {
     pub(crate) stop_time: NaiveTime,
     pub(crate) event_filter: EventTypeFilter,
     pub(crate) market_data_root: PathBuf,
+    pub(crate) native_bbo: bool,
 }
 
 impl Args {
@@ -26,10 +27,12 @@ impl Args {
         let mut event_filter = EventTypeFilter::empty();
         let mut saw_event_type = false;
         let mut market_data_root = None;
+        let mut native_bbo = false;
 
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--instrument" => instrument = Some(required_arg(&mut args, "--instrument")?),
+                "--native-bbo" => native_bbo = true,
                 "--date" => {
                     let value = required_arg(&mut args, "--date")?;
                     date = Some(
@@ -78,6 +81,7 @@ impl Args {
                 EventTypeFilter::all()
             },
             market_data_root,
+            native_bbo,
         })
     }
 
@@ -96,8 +100,9 @@ impl Args {
 
 fn print_usage() {
     eprintln!(
-        "usage: feed_replay --instrument EXCHANGE.SYMBOL --date YYYY-MM-DD --start-time HH:MM[:SS[.frac]] --stop-time HH:MM[:SS[.frac]] [--type trade|trades|bbo|bbo_quantity|bbo_price|all]... [--market-data-root PATH]"
+        "usage: feed_replay --instrument EXCHANGE.SYMBOL --date YYYY-MM-DD --start-time HH:MM[:SS[.frac]] --stop-time HH:MM[:SS[.frac]] [--native-bbo] [--type trade|trades|bbo|bbo_quantity|bbo_price|all]... [--market-data-root PATH]"
     );
+    eprintln!("  --native-bbo reads the separate Aster or Binance USD-M one-level archive.");
     eprintln!();
     eprintln!("book output:");
     eprintln!("  Prints the Feed-owned bid and ask books after each matching update.");

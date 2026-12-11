@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 #[cfg(feature = "profiling")]
 use super::HistoricalReplayProfile;
-use super::recorded_markets::find_market_dir;
+use super::recorded_markets::find_market_stream_dir;
 
 const ARCHIVE: LevelArchive = LevelArchive {
     trade_side: ArchivedTradeSide::Aggressor,
@@ -44,7 +44,7 @@ pub(crate) fn load_test_packets(
 ) -> Result<Vec<MarketDataPacket>> {
     let mut continuation = ReplayContinuation::default();
     continuation.initialized = continuing;
-    BinanceHistoricalSource.load_packets(
+    BinanceHistoricalSource { native_bbo: false }.load_packets(
         market_data_root,
         instrument,
         start_ns,
@@ -56,7 +56,9 @@ pub(crate) fn load_test_packets(
     )
 }
 
-pub(crate) struct BinanceHistoricalSource;
+pub(crate) struct BinanceHistoricalSource {
+    pub(crate) native_bbo: bool,
+}
 
 impl BinanceHistoricalSource {
     pub(crate) fn load_packets(
@@ -71,7 +73,7 @@ impl BinanceHistoricalSource {
     ) -> Result<Vec<MarketDataPacket>> {
         load_level_packets(
             &ARCHIVE,
-            &market_dir(market_data_root, instrument)?,
+            &market_dir(market_data_root, instrument, self.native_bbo)?,
             instrument,
             start_ns,
             end_ns,
@@ -86,22 +88,29 @@ impl BinanceHistoricalSource {
 /// The market directory `instrument` is recorded in, named by its newest
 /// segment header or, for segments recorded before the header existed, its
 /// sidecar.
-fn market_dir(market_data_root: &Path, instrument: &InstrumentId) -> Result<PathBuf> {
+fn market_dir(
+    market_data_root: &Path,
+    instrument: &InstrumentId,
+    native_bbo: bool,
+) -> Result<PathBuf> {
+    let stream = if native_bbo { "bbo" } else { "events" };
     if instrument.as_str().starts_with("ASTER.") {
-        return find_market_dir(
+        return find_market_stream_dir(
             market_data_root,
             "aster",
             &["usdm"],
             "Aster",
             instrument.as_str(),
+            stream,
         );
     }
-    find_market_dir(
+    find_market_stream_dir(
         market_data_root,
         "binance",
         &["spot", "usdm"],
         "Binance",
         instrument.as_str(),
+        stream,
     )
 }
 
@@ -123,12 +132,12 @@ mod tests {
             json!({}),
         );
         assert_eq!(
-            market_dir(&root, &InstrumentId::from("BINANCE.MONUSDTP")).unwrap(),
+            market_dir(&root, &InstrumentId::from("BINANCE.MONUSDTP"), false).unwrap(),
             root.join("binance/usdm/events/MONUSDT")
         );
         for other in ["BINANCE.MONUSDT", "BINANCE_PERP.MONUSDT"] {
             assert!(
-                market_dir(&root, &InstrumentId::from(other)).is_err(),
+                market_dir(&root, &InstrumentId::from(other), false).is_err(),
                 "{other} should not resolve"
             );
         }

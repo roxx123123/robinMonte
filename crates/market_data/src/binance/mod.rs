@@ -5,7 +5,8 @@ use crate::level_events::{
     levels_from_string_pairs,
 };
 use crate::live_publish::{
-    BestEffortNatsPublisher, LiveBatcher, LiveEnvelopeHeader, new_publisher_session_id,
+    BestEffortNatsPublisher, LiveBatcher, LiveEnvelopeHeader, LiveEnvelopeMeta,
+    new_publisher_session_id,
 };
 use crate::recorded_instruments::RECORDED_INSTRUMENTS_ENV;
 use crate::recorder_common::{
@@ -15,7 +16,9 @@ use crate::recorder_common::{
 use crate::recorder_websocket::{ReadyFrames, connect_websocket};
 use crate::rotating_writer::{RotatingAvroWriter, RotatingWriterSpec};
 use anyhow::{Context, Result, anyhow, bail};
-use apache_avro::{Codec, Schema, types::Value};
+#[cfg(test)]
+use apache_avro::Codec;
+use apache_avro::{Schema, types::Value};
 use dotenvy::dotenv;
 use futures_util::{Sink, SinkExt, StreamExt, future::try_join_all};
 use monte_core::Side;
@@ -27,7 +30,6 @@ use serde_json::{json, value::RawValue};
 use std::{
     collections::{HashMap, HashSet},
     ops::Deref,
-    path::PathBuf,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::time::{Duration, Instant, sleep_until};
@@ -136,6 +138,7 @@ struct CategoryApp {
     depth_levels: u16,
     depth_interval: String,
     markets: HashMap<String, MarketRuntime>,
+    bbo_markets: HashMap<String, MarketRuntime>,
     /// The book each diff-depth market follows, by symbol; empty on the
     /// partial stream.
     diff_books: HashMap<String, DiffBook>,
@@ -165,36 +168,29 @@ impl CategoryApp {
         let mut apps = Vec::new();
         let http = depth_snapshot::http_client()?;
         for category in [BinanceCategory::Spot, BinanceCategory::Usdm] {
-            let markets = config
+            let mut markets = HashMap::new();
+            let mut bbo_markets = HashMap::new();
+            for market in config
                 .markets
                 .iter()
                 .filter(|market| market.category == category)
-                .map(|market| {
-                    Ok((
-                        market.symbol.clone(),
-                        MarketRuntime {
-                            live: LiveBatcher::new(
-                                publisher.clone(),
-                                LiveEnvelopeHeader::for_market(
-                                    venue.instrument_prefix(),
-                                    &market.instrument_symbol,
-                                    Some(market.category.as_str()),
-                                    &publisher_session_id,
-                                ),
-                            ),
-                            writer: new_background(
-                                venue,
-                                schema,
-                                config.avro_codec.codec(),
-                                config.data_dir.clone(),
-                                market,
-                                recording_start_ns,
-                                config.segment_duration,
-                            )?,
-                        },
-                    ))
-                })
-                .collect::<Result<HashMap<_, _>>>()?;
+            {
+                let runtime = |stream| {
+                    MarketRuntime::new(
+                        &config,
+                        schema,
+                        market,
+                        stream,
+                        publisher.clone(),
+                        &publisher_session_id,
+                        recording_start_ns,
+                    )
+                };
+                markets.insert(market.symbol.clone(), runtime("events")?);
+                if config.record_bbo && category == BinanceCategory::Usdm {
+                    bbo_markets.insert(market.symbol.clone(), runtime("bbo")?);
+                }
+            }
             if markets.is_empty() {
                 continue;
             }
@@ -218,6 +214,7 @@ impl CategoryApp {
                 depth_levels: config.depth_levels,
                 depth_interval: config.depth_interval.clone(),
                 markets,
+                bbo_markets,
                 diff_books,
                 fetcher: SnapshotFetcher::new(
                     venue,
@@ -412,29 +409,23 @@ impl CategoryApp {
 
     fn add_market(&mut self, config: &Config, market: MarketConfig) -> Result<()> {
         let recording_start_ns = now_timestamp_ns()?;
-        self.markets.insert(
-            market.symbol.clone(),
-            MarketRuntime {
-                live: LiveBatcher::new(
-                    self.publisher.clone(),
-                    LiveEnvelopeHeader::for_market(
-                        self.venue.instrument_prefix(),
-                        &market.instrument_symbol,
-                        Some(market.category.as_str()),
-                        &self.publisher_session_id,
-                    ),
-                ),
-                writer: new_background(
-                    self.venue,
-                    self.schema,
-                    config.avro_codec.codec(),
-                    config.data_dir.clone(),
-                    &market,
-                    recording_start_ns,
-                    config.segment_duration,
-                )?,
-            },
-        );
+        let runtime = |stream| {
+            MarketRuntime::new(
+                config,
+                self.schema,
+                &market,
+                stream,
+                self.publisher.clone(),
+                &self.publisher_session_id,
+                recording_start_ns,
+            )
+        };
+        self.markets
+            .insert(market.symbol.clone(), runtime("events")?);
+        if !self.bbo_markets.is_empty() {
+            self.bbo_markets
+                .insert(market.symbol.clone(), runtime("bbo")?);
+        }
         if let Some(book) = DiffBook::for_stream(self.book_stream, self.category) {
             self.diff_books.insert(market.symbol.clone(), book);
         }
@@ -445,6 +436,7 @@ impl CategoryApp {
         market_streams(
             self.venue,
             self.book_stream,
+            !self.bbo_markets.is_empty(),
             self.depth_levels,
             &self.depth_interval,
             symbol,
@@ -452,7 +444,11 @@ impl CategoryApp {
     }
 
     fn close_expired_writers(&mut self, now_ns: i64) -> Result<()> {
-        for market in self.markets.values_mut() {
+        for market in self
+            .markets
+            .values_mut()
+            .chain(self.bbo_markets.values_mut())
+        {
             market.writer.close_expired(now_ns)?;
         }
         Ok(())
@@ -461,17 +457,29 @@ impl CategoryApp {
     /// Publishes every market's gathered live envelope, then queues the
     /// archive rows held for it.
     fn flush_live(&mut self) -> Result<()> {
-        for market in self.markets.values_mut() {
+        for market in self
+            .markets
+            .values_mut()
+            .chain(self.bbo_markets.values_mut())
+        {
             market.live.flush();
         }
-        for market in self.markets.values_mut() {
+        for market in self
+            .markets
+            .values_mut()
+            .chain(self.bbo_markets.values_mut())
+        {
             market.writer.release()?;
         }
         Ok(())
     }
 
     fn close_writers(&mut self) -> Result<()> {
-        for market in self.markets.values_mut() {
+        for market in self
+            .markets
+            .values_mut()
+            .chain(self.bbo_markets.values_mut())
+        {
             market.writer.close()?;
         }
         Ok(())
@@ -500,6 +508,8 @@ impl CategoryApp {
             let result = self.handle_depth(stream, envelope.data.get(), received_timestamp_ns);
             self.warn_unknown_fields("depth", envelope.data, DEPTH_FIELDS);
             result
+        } else if stream.ends_with("@bookticker") {
+            self.handle_bbo(envelope.data.get(), received_timestamp_ns)
         } else if stream.contains("@trade")
             || (self.venue == RecorderVenue::Aster && stream.ends_with("@aggtrade"))
         {
@@ -581,6 +591,16 @@ impl CategoryApp {
         })
     }
 
+    fn handle_bbo(&mut self, data: &str, received_timestamp_ns: i64) -> Result<()> {
+        let ticker: WsBookTicker =
+            serde_json::from_str(data).context("invalid bookTicker message")?;
+        let symbol = normalize_symbol(&ticker.symbol);
+        if let Some(market) = self.bbo_markets.get_mut(&symbol) {
+            market.append_event(ticker.into_event(symbol, received_timestamp_ns)?)?;
+        }
+        Ok(())
+    }
+
     fn handle_trade(&mut self, data: &str, received_timestamp_ns: i64) -> Result<()> {
         let trade: WsTrade =
             serde_json::from_str(data).context("failed to decode Binance trade message")?;
@@ -632,6 +652,33 @@ struct MarketRuntime {
 }
 
 impl MarketRuntime {
+    fn new(
+        config: &Config,
+        schema: &'static Schema,
+        market: &MarketConfig,
+        stream: &'static str,
+        publisher: BestEffortNatsPublisher,
+        session: &str,
+        recording_start_ns: i64,
+    ) -> Result<Self> {
+        let mut meta = LiveEnvelopeMeta::new(
+            config.venue.instrument_prefix(),
+            &market.instrument_symbol,
+            0,
+            session,
+            0,
+            0,
+        );
+        meta.market_type = Some(market.category.as_str().to_string());
+        if stream == "bbo" {
+            meta.channel = stream.to_string();
+        }
+        Ok(Self {
+            live: LiveBatcher::new(publisher, LiveEnvelopeHeader::new(&meta)),
+            writer: new_background(config, schema, market, stream, recording_start_ns)?,
+        })
+    }
+
     fn append_event(&mut self, event: BinanceEvent) -> Result<()> {
         let sequence_number = self.publish(&event);
         self.archive(event, sequence_number)
@@ -838,16 +885,56 @@ struct WsTrade {
     st: Option<i32>,
 }
 
-/// One background rotating writer for a Binance market.
+#[derive(Deserialize)]
+struct WsBookTicker {
+    #[serde(rename = "s")]
+    symbol: String,
+    #[serde(rename = "u")]
+    update_id: i64,
+    #[serde(rename = "E")]
+    event_time_ms: i64,
+    #[serde(rename = "T")]
+    transaction_time_ms: i64,
+    #[serde(rename = "b")]
+    bid_price: String,
+    #[serde(rename = "B")]
+    bid_size: String,
+    #[serde(rename = "a")]
+    ask_price: String,
+    #[serde(rename = "A")]
+    ask_size: String,
+    st: Option<i32>,
+}
+
+impl WsBookTicker {
+    fn into_event(self, symbol: String, received_timestamp_ns: i64) -> Result<BinanceEvent> {
+        Ok(BinanceEvent {
+            timestamp_ns: timestamp_ms_to_ns("bookTicker T", self.transaction_time_ms)?,
+            event_timestamp_ns: Some(timestamp_ms_to_ns("bookTicker E", self.event_time_ms)?),
+            received_timestamp_ns,
+            category: BinanceCategory::Usdm,
+            symbol,
+            source_sequence: Some(self.update_id),
+            first_update_id: None,
+            previous_final_update_id: None,
+            st: self.st,
+            payload: BinancePayload::Snapshot {
+                bids: levels_from_ws(vec![[self.bid_price, self.bid_size]], "bookTicker bid")?,
+                asks: levels_from_ws(vec![[self.ask_price, self.ask_size]], "bookTicker ask")?,
+            },
+        })
+    }
+}
+
+/// One background rotating writer per market and stream.
 fn new_background(
-    venue: RecorderVenue,
+    config: &Config,
     schema: &'static Schema,
-    codec: Codec,
-    data_dir: PathBuf,
     market: &MarketConfig,
+    stream: &'static str,
     recording_start_ns: i64,
-    segment_duration: Option<Duration>,
 ) -> Result<BackgroundAvroWriter> {
+    let venue = config.venue;
     RotatingAvroWriter::spawn(
         match venue {
             RecorderVenue::Binance => "binance-avro-writer",
@@ -855,11 +942,11 @@ fn new_background(
         },
         RotatingWriterSpec {
             schema,
-            codec,
-            dataset_dir: data_dir.join(market.category.as_str()).join("events"),
+            codec: config.avro_codec.codec(),
+            dataset_dir: config.data_dir.join(market.category.as_str()).join(stream),
             market_dir: market.symbol.clone(),
             metadata: vec![
-                ("dataset_kind".to_string(), "events".to_string()),
+                ("dataset_kind".to_string(), stream.to_string()),
                 ("exchange".to_string(), venue.archive_name().to_string()),
                 ("category".to_string(), market.category.as_str().to_string()),
                 ("symbol".to_string(), market.symbol.clone()),
@@ -874,7 +961,7 @@ fn new_background(
                 ("schema_version".to_string(), "v1".to_string()),
             ],
             recording_start_ns,
-            segment_duration,
+            segment_duration: config.segment_duration,
             label: venue.label(),
         },
     )

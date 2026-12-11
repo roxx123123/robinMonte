@@ -198,6 +198,62 @@ fn a_newly_listed_market_records_and_replays() {
 }
 
 #[test]
+fn native_bbo_and_depth_replay_from_separate_archives() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let depth = json!({
+        "stream": "dogeusdt@depth20@100ms",
+        "data": {
+            "e": "depthUpdate", "E": now_ms, "T": now_ms, "s": "DOGEUSDT",
+            "U": 10, "u": 11, "pu": 9,
+            "b": [["0.2", "5"], ["0.1999", "10"]], "a": [["0.2001", "6"]]
+        }
+    });
+    let bbo = json!({
+        "stream": "dogeusdt@bookTicker",
+        "data": {
+            "e": "bookTicker", "E": now_ms, "T": now_ms - 1, "s": "DOGEUSDT",
+            "u": 12, "b": "0.2", "B": "3", "a": "0.2001", "A": "6"
+        }
+    });
+    let usdm = runtime.block_on(scripted_socket(0, vec![depth, bbo]));
+    with_binance_vars(
+        &runtime,
+        "binance_native_bbo",
+        &[("perp", "DOGEUSDT")],
+        ("ws://unused", &usdm.url),
+        Some("perp"),
+        None,
+        &[("MARKET_DATA_RECORD_NATIVE_BBO", Some("true"))],
+        |root| {
+            let start = (now_timestamp_ns().unwrap() - 60_000_000_000) as u64;
+            run_until_done(&runtime, run_from_env).expect_err("closed");
+            let end = (now_timestamp_ns().unwrap() + 60_000_000_000) as u64;
+            let root = root.join("market_data");
+            let instrument = monte_core::InstrumentId::from("BINANCE.DOGEUSDTP");
+            let reader = crate::replay::HistoricalMarketDataReader::new(Some(root)).unwrap();
+            let depth = reader.load_packets(&instrument, start, end).unwrap();
+            let bbo = reader
+                .with_native_bbo()
+                .load_packets(&instrument, start, end)
+                .unwrap();
+            assert_eq!(depth.len(), 1);
+            assert_eq!(bbo.len(), 1);
+            let packet = bbo.into_iter().next().unwrap();
+            let update = packet.into_updates().into_iter().next().unwrap();
+            let book = update.as_book_snapshot().unwrap();
+            assert_eq!(book.bids.len(), 1);
+            assert_eq!(book.asks.len(), 1);
+            assert_eq!(book.bids[0].quantity(), 3.0);
+            assert_eq!(
+                update.header.venue_timestamp_ns,
+                Some(((now_ms - 1) * 1_000_000) as u64)
+            );
+        },
+    );
+}
+
+#[test]
 fn unlisted_repeated_and_other_category_entries_are_refused() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     for (markets, category, error) in [
@@ -362,4 +418,3 @@ fn a_silent_connection_ends_the_recorder() {
         },
     );
 }
-

@@ -28,12 +28,13 @@ impl FeedReplay {
         let registry = SignalRegistry::new();
         let market_data =
             MarketDataEngine::from_signal_configs(&[], vec![instrument.clone()], &registry)?;
-        let replay = HistoricalReplayRun::new(
-            HistoricalMarketDataReader::new(Some(args.market_data_root.clone()))?,
-            vec![instrument],
-            start_ns,
-            stop_ns,
-        )?;
+        let reader = HistoricalMarketDataReader::new(Some(args.market_data_root.clone()))?;
+        let reader = if args.native_bbo {
+            reader.with_native_bbo()
+        } else {
+            reader
+        };
+        let replay = HistoricalReplayRun::new(reader, vec![instrument], start_ns, stop_ns)?;
 
         Ok(Self {
             args,

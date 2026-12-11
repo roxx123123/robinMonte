@@ -244,6 +244,7 @@ fn format_replay_profile_ns(ns: u128) -> String {
 #[derive(Clone)]
 pub struct HistoricalMarketDataReader {
     market_data_root: PathBuf,
+    native_bbo: bool,
 }
 
 struct InstrumentReplayLoad {
@@ -570,7 +571,16 @@ impl HistoricalMarketDataReader {
         let market_data_root = market_data_root
             .or_else(|| env_var_any(&["MARKET_DATA_ROOT", "DATA_DIR"]).map(PathBuf::from))
             .unwrap_or_else(|| PathBuf::from("data"));
-        Ok(Self { market_data_root })
+        Ok(Self {
+            market_data_root,
+            native_bbo: false,
+        })
+    }
+
+    /// Read the venue's native one-level snapshots from its BBO stream.
+    pub fn with_native_bbo(mut self) -> Self {
+        self.native_bbo = true;
+        self
     }
 
     /// Load packets for one instrument in the order persisted in the underlying Avro files.
@@ -607,6 +617,9 @@ impl HistoricalMarketDataReader {
             .as_str()
             .split_once('.')
             .ok_or_else(|| anyhow!("instrument must have exchange prefix: {instrument}"))?;
+        if self.native_bbo && !matches!(exchange, "ASTER" | "BINANCE") {
+            bail!("native BBO replay is unavailable for {instrument}");
+        }
         let mut continuation = continuation;
         let packets = match exchange {
             "KURU1" => KuruHistoricalSource.load_packets(
@@ -680,7 +693,10 @@ impl HistoricalMarketDataReader {
                 #[cfg(feature = "profiling")]
                 profile.as_deref_mut(),
             ),
-            "ASTER" | "BINANCE" => BinanceHistoricalSource.load_packets(
+            "ASTER" | "BINANCE" => BinanceHistoricalSource {
+                native_bbo: self.native_bbo,
+            }
+            .load_packets(
                 &self.market_data_root,
                 instrument,
                 start_ns,

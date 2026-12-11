@@ -131,11 +131,29 @@ pub(crate) fn find_market_dir(
     label: &str,
     instrument: &str,
 ) -> Result<PathBuf> {
+    find_market_stream_dir(
+        market_data_root,
+        venue_dir,
+        categories,
+        label,
+        instrument,
+        "events",
+    )
+}
+
+pub(crate) fn find_market_stream_dir(
+    market_data_root: &Path,
+    venue_dir: &str,
+    categories: &[&str],
+    label: &str,
+    instrument: &str,
+    stream: &str,
+) -> Result<PathBuf> {
     let venue_root = market_data_root.join(venue_dir);
     for category in categories {
-        let events = venue_root.join(category).join("events");
-        if let Some(dir) = market_dir_name(&events, instrument)? {
-            return Ok(events.join(dir));
+        let stream_root = venue_root.join(category).join(stream);
+        if let Some(dir) = market_dir_name(&stream_root, instrument)? {
+            return Ok(stream_root.join(dir));
         }
     }
     Err(anyhow::anyhow!(
