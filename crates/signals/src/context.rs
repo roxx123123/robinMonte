@@ -107,6 +107,7 @@ pub struct SignalContext {
     /// pass so signals that implement both `on_signal_update` and
     /// `on_signal_valid_update` can run at most once per propagation pass.
     propagation_id: u64,
+    pub(crate) reference_depth: BTreeMap<InstrumentId, (u64, f64, f64)>,
     /// This strategy's orders the venue's book shows, by instrument; see
     /// `SignalGraph::set_own_resting_orders`. Empty outside a live strategy.
     own_resting_orders: BTreeMap<InstrumentId, OwnRestingOrders>,
@@ -120,6 +121,7 @@ impl Clone for SignalContext {
             snapshots: self.snapshots.clone(),
             now_ns: self.now_ns,
             propagation_id: self.propagation_id,
+            reference_depth: self.reference_depth.clone(),
             own_resting_orders: self.own_resting_orders.clone(),
             book_pricing_cache: RefCell::new(BookPricingCache::default()),
         }
@@ -133,6 +135,7 @@ impl SignalContext {
             snapshots,
             now_ns: 0,
             propagation_id: 0,
+            reference_depth: BTreeMap::new(),
             own_resting_orders: BTreeMap::new(),
             book_pricing_cache: RefCell::new(BookPricingCache::default()),
         }

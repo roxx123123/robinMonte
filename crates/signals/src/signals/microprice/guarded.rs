@@ -9,6 +9,9 @@ struct Guard {
     ages: [u64; 2],
     last: [Option<u64>; 2],
     prices: [Option<f64>; 2],
+    reference_top: Option<(f64, f64)>,
+    verified: u64,
+    paused: bool,
     bids: Vec<Level>,
     asks: Vec<Level>,
     alpha: f64,
@@ -62,6 +65,9 @@ pub(crate) fn build(config: &SignalConfig) -> Result<Box<dyn Signal>, BuildError
         asks: vec![],
         last: [None; 2],
         prices: [None; 2],
+        reference_top: None,
+        verified: 0,
+        paused: false,
         samples: 0,
         last_second: None,
         basis: None,
@@ -79,25 +85,65 @@ impl Guard {
             0.,
         );
     }
-    fn fresh(&self, now: u64) -> bool {
-        (0..2).all(|i| {
-            self.last[i]
-                .and_then(|ts| now.checked_sub(ts))
-                .is_some_and(|age| age < self.ages[i])
-        })
-    }
     fn reset(&mut self) -> SignalUpdate {
         self.samples = 0;
         self.basis = None;
+        self.paused = false;
         self.set_number_and_validity(None)
     }
-    fn evaluate(&mut self, now: u64, tick: bool) -> SignalUpdate {
+
+    fn check_inputs(&mut self, ctx: &SignalContext) -> Option<SignalUpdate> {
+        let now = ctx.now_ns();
+        let [Some(local), Some(reference)] = self.last else {
+            return Some(self.reset());
+        };
+        if now < local
+            || now - local >= self.ages[0]
+            || now < reference
+            || self.prices.contains(&None)
+        {
+            return Some(self.reset());
+        }
+        let mut verified = reference;
+        if let Some(&(ts, bid, ask)) = ctx.reference_depth.get(&self.instruments[1])
+            && ts > reference
+            && ts <= now
+            && now - ts < SECOND.min(self.ages[1])
+            && self.reference_top == Some((bid, ask))
+        {
+            verified = ts;
+        } else if now - reference >= self.ages[1] {
+            // Only a fully warmed basis may survive a reference-only interruption.
+            if self.samples < self.warmup || now.saturating_sub(self.verified) >= 30 * SECOND {
+                return Some(self.reset());
+            }
+            self.paused = true;
+            return Some(self.set_number_and_validity(None));
+        }
+        if self.paused {
+            let gap = now.saturating_sub(self.verified);
+            self.paused = false;
+            if self.last_second != Some(now / SECOND) {
+                self.last_second = None;
+            }
+            if gap >= 30 * SECOND {
+                self.reset();
+            } else if gap >= 5 * SECOND {
+                self.samples = self.warmup.saturating_sub(5);
+            }
+        }
+        self.verified = self.verified.max(verified);
+        None
+    }
+
+    fn evaluate(&mut self, ctx: &SignalContext, tick: bool) -> SignalUpdate {
+        if let Some(update) = self.check_inputs(ctx) {
+            return update;
+        }
+        let now = ctx.now_ns();
         let [Some(local), Some(reference)] = self.prices else {
             return self.reset();
         };
-        if !self.fresh(now) {
-            return self.reset();
-        }
         let gap = local - reference;
         let bps = 10000. / local;
         if gap.abs() * bps > self.abs_limit {
@@ -178,14 +224,16 @@ impl Signal for Guard {
         Some(GUARD_INTERVAL_NS)
     }
     fn on_time_clock(&mut self, ctx: &SignalContext) -> SignalUpdate {
-        self.evaluate(ctx.now_ns(), true)
+        self.evaluate(ctx, true)
     }
     fn now_subscribed(&self) -> bool {
         true
     }
     fn on_now_changed(&mut self, ctx: &SignalContext) -> SignalUpdate {
-        if self.basis.is_some() && !self.fresh(ctx.now_ns()) {
-            return self.reset();
+        if self.basis.is_some()
+            && let Some(update) = self.check_inputs(ctx)
+        {
+            return update;
         }
         SignalUpdate::none()
     }
@@ -195,13 +243,13 @@ impl Signal for Guard {
         _: &InstrumentId,
     ) -> SignalUpdate {
         self.external(ctx);
-        self.evaluate(ctx.now_ns(), false)
+        self.evaluate(ctx, false)
     }
     fn on_book_update(&mut self, ctx: &SignalContext, event: &FeedBookUpdate) -> SignalUpdate {
         let feed = event.feed;
         let i = usize::from(feed.instrument() == &self.instruments[1]);
         if event.is_synthetic || self.last[i].is_some_and(|t| event.timestamp < t) {
-            return self.evaluate(ctx.now_ns(), false);
+            return self.evaluate(ctx, false);
         }
         self.last[i] = Some(event.timestamp);
         if i == 0 {
@@ -209,13 +257,12 @@ impl Signal for Guard {
             keep_levels(&mut self.asks, feed.sell_book().levels());
             self.external(ctx);
         } else {
-            self.prices[1] = price(
-                feed.buy_book().best().map(Level::from),
-                feed.sell_book().best().map(Level::from),
-                self.alpha,
-            );
+            let bid = feed.buy_book().best().map(Level::from);
+            let ask = feed.sell_book().best().map(Level::from);
+            self.reference_top = bid.zip(ask).map(|(b, a)| (b.price, a.price));
+            self.prices[1] = price(bid, ask, self.alpha);
         }
-        self.evaluate(ctx.now_ns(), false)
+        self.evaluate(ctx, false)
     }
 }
 
@@ -302,6 +349,77 @@ mod tests {
             assert_eq!(g.signal_value(&ID.into()), Some(SignalValue::Number(100.)));
         }
     }
+    #[test]
+    fn depth_confirms_both_prices_only_after_a_native_quote() {
+        let mut g = graph();
+        let id = InstrumentId::from("B.X");
+        let top = |t| Some((t, 100. - 0.01, 100. + 0.01));
+        for t in 1..=3 {
+            g.set_reference_depth(&id, top(t * SECOND));
+            book(&mut g, "A.X", 100., t * SECOND);
+            g.on_time_clock(t * SECOND, &[GUARD_INTERVAL_NS]);
+            assert!(!valid(&g));
+        }
+        sample(&mut g, 4);
+        sample(&mut g, 5);
+        g.set_reference_depth(&id, Some((6 * SECOND, 98., 102.)));
+        book(&mut g, "A.X", 100., 6 * SECOND);
+        g.on_time_clock(6 * SECOND, &[GUARD_INTERVAL_NS]);
+        assert!(valid(&g)); // fresh BBO wins
+        for t in 7..=12 {
+            g.set_reference_depth(&id, top(t * SECOND));
+            book(&mut g, "A.X", 100., t * SECOND);
+            g.on_time_clock(t * SECOND, &[GUARD_INTERVAL_NS]);
+            assert!(valid(&g));
+        }
+        for evidence in [
+            None,
+            top(11 * SECOND),
+            Some((12 * SECOND, 99.98, 100.01)),
+            Some((12 * SECOND, 99.99, 100.02)),
+            Some((12 * SECOND, 99.98, 100.02)),
+        ] {
+            g.set_reference_depth(&id, evidence);
+            let now = g.now_ns() + 1;
+            g.on_time_clock(now, &[]);
+            assert!(!valid(&g));
+            g.set_reference_depth(&id, top(now));
+            g.on_time_clock(now + 1, &[GUARD_INTERVAL_NS]);
+            assert!(valid(&g));
+        }
+    }
+
+    #[test]
+    fn reference_recovery_uses_last_verified_time_and_rechecks_risk() {
+        for (gap, required) in [(4, 1), (5, 5), (29, 5), (30, 30)] {
+            let mut c = config();
+            c.params.insert("basis_warmup_seconds".into(), json!(30));
+            let mut g = SignalGraph::from_configs(&[c], &SignalRegistry::with_builtins()).unwrap();
+            for t in 1..=30 {
+                sample(&mut g, t);
+            }
+            assert!(valid(&g));
+            for t in 31..30 + gap {
+                book(&mut g, "A.X", 100., t * SECOND);
+                g.on_time_clock(t * SECOND, &[GUARD_INTERVAL_NS]);
+                assert_eq!(valid(&g), t == 31);
+            }
+            for n in 1..=required {
+                sample(&mut g, 30 + gap + n - 1);
+                assert_eq!(valid(&g), n == required, "gap={gap} n={n}");
+            }
+        }
+        let mut g = graph();
+        sample(&mut g, 1);
+        sample(&mut g, 2);
+        for t in 3..=5 {
+            book(&mut g, "A.X", 100., t * SECOND);
+            g.on_time_clock(t * SECOND, &[GUARD_INTERVAL_NS]);
+        }
+        book(&mut g, "B.X", 100.16, 5 * SECOND + 1);
+        assert!(!valid(&g));
+    }
+
     #[test]
     fn reject_bad_limits() {
         for (key, v) in [

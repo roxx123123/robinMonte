@@ -968,6 +968,18 @@ impl ShadowRuntime {
             .engine
             .market_data
             .set_live_now_ns(packet_receive_ts);
+        if let Some(recheck) = self.feed_silence.reference_depth(
+            &envelope,
+            now,
+            &mut self.runner.engine.market_data,
+        ) {
+            if recheck {
+                // Advance validity immediately without sampling the basis off-grid.
+                cycles.push(self.runner.on_time_clock(now, &[]).map_err(runner_error)?);
+                self.record_market_cycles(&cycles);
+            }
+            return Ok(cycles);
+        }
         if let Some(hold) =
             self.feed_sequences
                 .observe(&mut self.runner.engine.market_data, &envelope.meta, now)
@@ -1927,11 +1939,26 @@ fn shadow_subjects(
     config: &RuntimeConfig,
     configured_subjects: &[String],
 ) -> Result<Vec<String>, CliError> {
-    if !configured_subjects.is_empty() {
+    let mut subjects = if configured_subjects.is_empty() {
+        primary_subjects(config)?
+    } else {
         check_configured_subjects(config, configured_subjects)?;
-        return Ok(configured_subjects.to_vec());
+        configured_subjects.to_vec()
+    };
+    for signal in &config.strategy.signals {
+        if signal.signal_type.as_deref() == Some("GuardedReference")
+            && let Some(id) = signal.params.get("reference").and_then(Value::as_str)
+        {
+            let subject = market_data_subject_for_instrument(&id.into(), DEFAULT_CHANNEL);
+            if !subjects.contains(&subject) {
+                subjects.push(subject);
+            }
+        }
     }
+    Ok(subjects)
+}
 
+fn primary_subjects(config: &RuntimeConfig) -> Result<Vec<String>, CliError> {
     let mut subjects = Vec::new();
     for feed in &config.strategy.feeds {
         let Some(instrument) = feed.params.get("instrument").and_then(Value::as_str) else {
@@ -3859,6 +3886,22 @@ mod tests {
         assert!(subjects.contains(&"md.binance.xautusdtp.bbo".to_string()));
         assert_eq!(subjects.len(), 3);
         assert!(shadow_subjects(&config, &subjects).is_ok());
+    }
+
+    #[test]
+    fn guarded_reference_adds_auxiliary_depth_to_automatic_and_explicit_subjects() {
+        let mut config = RuntimeConfig::from_json(runtime_config_json()).unwrap();
+        config.strategy.native_bbo_feeds.insert(InstrumentId::from("BINANCE.XAUTUSDTP"));
+        config.strategy.signals.push(serde_json::from_value(serde_json::json!({
+            "id":"GuardedReference:test", "type":"GuardedReference",
+            "reference":"BINANCE.XAUTUSDTP", "max_reference_age_ms":2000
+        })).unwrap());
+        let primary = primary_subjects(&config).unwrap();
+        let subjects = shadow_subjects(&config, &[]).unwrap();
+        assert_eq!(subjects, shadow_subjects(&config, &primary).unwrap());
+        assert_eq!(subjects.len(), primary.len() + 1);
+        assert!(subjects.contains(&"md.binance.xautusdtp.bbo".to_owned()));
+        assert!(subjects.contains(&"md.binance.xautusdtp.default".to_owned()));
     }
 
     #[test]

@@ -407,6 +407,15 @@ impl SignalGraph {
         *feed.subscriptions_mut() = subscriptions;
     }
 
+    /// Validation only. Never publish this as a book or advance the BBO clock.
+    pub fn set_reference_depth(&mut self, id: &InstrumentId, top: Option<(u64, f64, f64)>) {
+        if let Some(top) = top {
+            self.context.reference_depth.insert(id.clone(), top);
+        } else {
+            self.context.reference_depth.remove(id);
+        }
+    }
+
     pub fn on_book_update(&mut self, event: &FeedBookUpdate) -> Vec<SignalNotification> {
         #[cfg(feature = "profiling")]
         let start = self.profile.enabled().then(Instant::now);

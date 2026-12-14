@@ -567,7 +567,7 @@ fn guarded_reference_cancels_resting_quotes_when_silent_or_unseeded() {
     }"#,
     )
     .unwrap();
-    for empty in [false, true] {
+    for (empty, mismatch) in [(false, false), (true, false), (false, true)] {
         let mut engine = StrategyEngine::from_config(
             &config,
             &RuntimeBuildOptions::new(0.01),
@@ -592,6 +592,33 @@ fn guarded_reference_cancels_resting_quotes_when_silent_or_unseeded() {
         let quote = engine.on_time_clock(1_000_000_000, clocks).unwrap();
         assert_eq!(submits(&quote), 2);
         accept_all_submits(&mut engine, &quote, 1_000_000_001);
+        if mismatch {
+            let id = InstrumentId::from("BINANCE.MONUSDTP");
+            engine
+                .on_market_data_packet(MarketDataPacket::book_snapshot(BookSnapshot::new(
+                    1_300_000_000,
+                    "KURU1.MONUSDC",
+                    vec![FeedBookLevel::aggregate(99., 10000.)],
+                    vec![FeedBookLevel::aggregate(101., 10000.)],
+                )))
+                .unwrap();
+            engine
+                .market_data
+                .signal_graph
+                .set_reference_depth(&id, Some((2_000_000_000, 99., 101.)));
+            assert_eq!(
+                cancels(&engine.on_time_clock(2_100_000_000, clocks).unwrap()),
+                0
+            );
+            engine
+                .market_data
+                .signal_graph
+                .set_reference_depth(&id, Some((2_110_000_000, 99., 101.01)));
+            let hold = engine.on_time_clock(2_110_000_000, &[]).unwrap();
+            assert_eq!(cancels(&hold), 2);
+            assert_eq!(submits(&hold), 0);
+            continue;
+        }
         let hold = if empty {
             engine
                 .on_market_data_packet(empty_snapshot(1_100_000_000, "BINANCE.MONUSDTP"))

@@ -62,6 +62,25 @@ struct HeardFeed {
 }
 
 impl FeedSilence {
+    // Consume the auxiliary stream before primary sequence and silence checks.
+    // Return whether a stale BBO needs immediate revalidation.
+    pub(super) fn reference_depth(
+        &mut self,
+        envelope: &ParsedEnvelope,
+        now: u64,
+        market: &mut MarketDataEngine,
+    ) -> Option<bool> {
+        let meta = &envelope.meta;
+        if meta.channel != DEFAULT_CHANNEL {
+            return None;
+        }
+        let w = self.references.get_mut(&meta.instrument)?;
+        let top = w.depth.observe(envelope, now);
+        let same_session = w.session.is_some() && w.session == meta.publisher_session_id;
+        market.signal_graph.set_reference_depth(&meta.instrument, top.filter(|_| same_session));
+        Some(w.received.is_some_and(|ts| now.saturating_sub(ts) >= w.limit))
+    }
+
     pub(super) fn accept_bbo(&mut self, envelope: &ParsedEnvelope, now: u64) -> bool {
         let Some(w) = self.references.get_mut(&envelope.meta.instrument) else { return true };
         envelope.packet.as_ref().is_some_and(|packet| w.accept(&envelope.meta, packet.timestamp(), now))

@@ -816,6 +816,22 @@ impl<V: LiveVenue> LiveRuntime<V> {
             .engine
             .market_data
             .set_live_now_ns(packet_receive_ts);
+        if let Some(recheck) = self.feed_silence.reference_depth(
+            &envelope,
+            now,
+            &mut self.runner.engine.market_data,
+        ) {
+            if recheck {
+                // Advance validity immediately without sampling the basis off-grid.
+                cycles.push(
+                    self.runner
+                        .on_time_clock(now, &[])
+                        .map_err(|error| CliError::Live(format!("{error:?}")))?,
+                );
+                self.record_market_cycles(&cycles);
+            }
+            return Ok(cycles);
+        }
         if let Some(hold) =
             self.feed_sequences
                 .observe(&mut self.runner.engine.market_data, &envelope.meta, now)
