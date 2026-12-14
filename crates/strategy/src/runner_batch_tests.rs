@@ -740,7 +740,7 @@ fn partial_split_replace_keeps_sent_parent_cancel_and_reverts_only_child() {
         .engine
         .order_manager
         .apply_intents(
-            [OrderIntent::ModifyLimit {
+            [OrderIntent::AmendLimit {
                 actor_id: actor.clone(),
                 instrument: instrument.clone(),
                 side: Side::Buy,

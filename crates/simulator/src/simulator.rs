@@ -154,7 +154,7 @@ enum CrossedRealLiquidity {
 pub struct OrderBookExchangeSimulator {
     instrument: InstrumentId,
     config: OrderBookExchangeSimulatorConfig,
-    /// What the instrument's venue does with modifies, from the venue
+    /// What the instrument's venue does with amends, from the venue
     /// capability table, so a simulated venue answers as the live one does.
     capabilities: VenueCapabilities,
     queue_model: QueueModel,
@@ -434,7 +434,7 @@ impl OrderBookExchangeSimulator {
         Ok(request)
     }
 
-    /// Replace the parent with a new order at the modify latency. If the parent
+    /// Replace the parent with a new order at the amend latency. If the parent
     /// is gone by then, the new order is rejected. A post-only order that would
     /// cross leaves the parent where the venue does both or neither (Crystal,
     /// Perpl), and cancels it where the venue cancels it anyway (KURU2,
@@ -460,12 +460,12 @@ impl OrderBookExchangeSimulator {
         });
         let latency_ns = self
             .config
-            .modify_latency_ns()
+            .amend_latency_ns()
             .saturating_add(speed_bump_ns);
-        // On a venue that pipelines modifies, the parent can be the new order
-        // of a modify that has not reached the book yet: it is there by the
+        // On a venue that pipelines amends, the parent can be the new order
+        // of an amend that has not reached the book yet: it is there by the
         // time this one arrives, sent after it at the same latency.
-        let parent_pending = self.capabilities.pipelines_modifies()
+        let parent_pending = self.capabilities.pipelines_amends()
             && self.pending_replaces.iter().any(|pending| {
                 pending.replace.order.local_order_id == replace.parent.local_order_id
             });
@@ -1647,7 +1647,7 @@ impl OrderBookExchangeSimulator {
                         reject_reason,
                     ));
             }
-            if self.capabilities.rejected_modify_keeps_parent {
+            if self.capabilities.rejected_amend_keeps_parent {
                 self.remove_pending_cancels_for(&replacement.child);
                 self.events.extend(replacement.rejected(
                     timestamp,
@@ -1720,7 +1720,7 @@ impl OrderBookExchangeSimulator {
     /// canceled too, since the strategy already let it go.
     fn cancel_pending_replace(&mut self, timestamp: Timestamp, pending: PendingReplace) {
         let replacement = pending.replace.replacement();
-        // A pipelined modify's parent can itself be a modify still on its way:
+        // A pipelined amend's parent can itself be an amend still on its way:
         // that one never reaches the book either.
         if !self.live_orders.contains_key(&replacement.parent)
             && let Some(parent_replace) = self.remove_pending_replace_for(&replacement.parent)

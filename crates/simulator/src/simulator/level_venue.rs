@@ -100,7 +100,7 @@ impl OrderBookExchangeSimulator {
     /// says nothing about which side is stale, so it fills nothing.
     ///
     /// On a venue whose feed has `crossing_spares_canceling` (Lighter), an
-    /// order of ours with a cancel or modify already in flight is not filled
+    /// order of ours with a cancel or amend already in flight is not filled
     /// this way. We were racing the other side's order, a post-only one the
     /// venue would have refused once it met ours. One we were not trying to
     /// move would have rested there to meet it, and fills.
@@ -141,7 +141,7 @@ impl OrderBookExchangeSimulator {
         }
     }
 
-    /// Whether a cancel or modify of `local_order_id` has been sent and has
+    /// Whether a cancel or amend of `local_order_id` has been sent and has
     /// not yet reached the venue.
     fn cancel_in_flight(&self, local_order_id: &InternalOrderId) -> bool {
         self.pending_cancels

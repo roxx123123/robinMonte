@@ -339,7 +339,7 @@ impl Session {
                     .rejected(
                         now,
                         RejectReason::InvalidOrder(
-                            "Bybit does not support native modify".to_owned(),
+                            "Bybit does not support native amend".to_owned(),
                         ),
                         None,
                     )
@@ -621,7 +621,7 @@ impl Rest {
             )
             .await?;
         let code = value["retCode"].as_i64().unwrap_or(-1);
-        // 110043: "leverage not modified" (already at the requested leverage).
+        // 110043: "leverage not amended" (already at the requested leverage).
         if code == 0 || code == 110043 {
             Ok(())
         } else {

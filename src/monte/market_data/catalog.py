@@ -3,7 +3,8 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
+from monte.project_time import PROJECT_TIMEZONE
 import json
 import logging
 from pathlib import Path
@@ -27,7 +28,6 @@ from monte._hashing import file_sha256
 
 JsonObject = dict[str, Any]
 DEFAULT_CHANNEL = "default"
-UTC = timezone.utc
 CATALOG_SCHEMA_VERSION = 1
 LOGGER = logging.getLogger(__name__)
 
@@ -295,7 +295,7 @@ def write_manifest(
         "channel": key.channel,
         "date": key.date,
         "market_data_root": str(market_data_root),
-        "generated_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+        "generated_at": datetime.now(PROJECT_TIMEZONE).isoformat().replace("+00:00", "Z"),
         "segment_count": len(segments),
         "closed_segment_count": sum(1 for segment in segments if segment.closed),
         "active_segment_count": sum(1 for segment in segments if not segment.closed),

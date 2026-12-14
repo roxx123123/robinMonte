@@ -81,6 +81,10 @@ pub fn build_worker_live_venue(
             let (live, order_rules) = binance::build_binance_live_venue(config)?;
             Ok((live, binance::binance_shutdown_grace(venue), order_rules))
         }
+        VenueConfig::Aster(venue) => {
+            let (live, order_rules) = crate::aster::build(config, venue)?;
+            Ok((live, offchain_shutdown_grace(venue.shutdown_grace_secs), order_rules))
+        }
         VenueConfig::Bybit(venue) => {
             let (live, order_rules) = bybit::build_bybit_live_venue(config)?;
             Ok((live, bybit::bybit_shutdown_grace(venue), order_rules))

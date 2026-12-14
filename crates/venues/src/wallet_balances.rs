@@ -79,6 +79,11 @@ pub enum BalanceSource {
         api_key: String,
         api_secret: String,
     },
+    Aster {
+        symbol: String,
+        signer: String,
+        private_key: String,
+    },
     Bybit {
         rest_url: String,
         category: crate::bybit::Category,
@@ -138,6 +143,13 @@ impl BalanceReader {
             .map(|url| JsonRpc::new(url, Some(Duration::from_secs(5))))
             .transpose()?;
         Ok(Self { rpc, source, owner })
+    }
+
+    pub fn read_telemetry(&self) -> Result<Vec<WalletBalance>> {
+        if let BalanceSource::Aster { symbol, signer, private_key } = &self.source {
+            return crate::aster::read_balances(&self.owner, signer, private_key, symbol, true).map_err(EvmError::new);
+        }
+        self.read()
     }
 
     pub fn read(&self) -> Result<Vec<WalletBalance>> {
@@ -272,6 +284,9 @@ impl BalanceReader {
                     binance_perp_balances(&response, symbol, base, quote)
                 }
             };
+        }
+        if let BalanceSource::Aster { symbol, signer, private_key } = &self.source {
+            return crate::aster::read_balances(&self.owner, signer, private_key, symbol, false).map_err(EvmError::new);
         }
         if let BalanceSource::Bybit {
             rest_url,
@@ -446,6 +461,7 @@ impl BalanceReader {
             | BalanceSource::Lighter { .. }
             | BalanceSource::Okx { .. }
             | BalanceSource::Binance { .. }
+            | BalanceSource::Aster { .. }
             | BalanceSource::Bybit { .. }
             | BalanceSource::Coinbase { .. } => {
                 unreachable!("read over HTTP above")

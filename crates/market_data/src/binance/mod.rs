@@ -68,6 +68,7 @@ const SILENCE_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 6
 pub(crate) mod book_sync;
 mod config;
 mod depth_snapshot;
+mod bbo_depth;
 mod diff_book;
 
 use config::{BinanceCategory, BookStream, Config, MarketConfig, market_streams};
@@ -463,6 +464,9 @@ impl CategoryApp {
             .chain(self.bbo_markets.values_mut())
         {
             market.live.flush();
+            if let Some(merged) = &mut market.bbo_depth {
+                merged.live.flush();
+            }
         }
         for market in self
             .markets
@@ -596,7 +600,11 @@ impl CategoryApp {
             serde_json::from_str(data).context("invalid bookTicker message")?;
         let symbol = normalize_symbol(&ticker.symbol);
         if let Some(market) = self.bbo_markets.get_mut(&symbol) {
-            market.append_event(ticker.into_event(symbol, received_timestamp_ns)?)?;
+            let event = ticker.into_event(symbol, received_timestamp_ns)?;
+            if let Some(merged) = self.markets.get_mut(&event.symbol).and_then(|m| m.bbo_depth.as_mut()) {
+                merged.ticker(&event);
+            }
+            market.append_event(event)?;
         }
         Ok(())
     }
@@ -648,6 +656,7 @@ impl CategoryApp {
 struct MarketRuntime {
     /// The live envelope the events of the current socket read gather in.
     live: LiveBatcher,
+    bbo_depth: Option<bbo_depth::BboDepth>,
     writer: BackgroundAvroWriter,
 }
 
@@ -673,13 +682,24 @@ impl MarketRuntime {
         if stream == "bbo" {
             meta.channel = stream.to_string();
         }
+        let live = LiveBatcher::new(publisher.clone(), LiveEnvelopeHeader::new(&meta));
+        let bbo_depth = (config.venue == RecorderVenue::Aster && stream == "events").then(|| {
+            meta.channel = crate::live_consume::ASTER_BBO_DEPTH.to_owned();
+            bbo_depth::BboDepth::new(LiveBatcher::new(publisher, LiveEnvelopeHeader::new(&meta)))
+        });
         Ok(Self {
-            live: LiveBatcher::new(publisher, LiveEnvelopeHeader::new(&meta)),
+            live,
+            bbo_depth,
             writer: new_background(config, schema, market, stream, recording_start_ns)?,
         })
     }
 
     fn append_event(&mut self, event: BinanceEvent) -> Result<()> {
+        if let Some(merged) = &mut self.bbo_depth
+            && matches!(event.payload, BinancePayload::Trade { .. })
+        {
+            merged.trade(&event);
+        }
         let sequence_number = self.publish(&event);
         self.archive(event, sequence_number)
     }

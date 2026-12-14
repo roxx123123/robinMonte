@@ -394,12 +394,12 @@ fn negative_fill_delta_requires_request_latencies_at_least_lookahead() {
     );
     assert!(
         OrderBookExchangeSimulatorConfig::new(5, 5)
-            .with_modify_latency_to_md_ms(4)
+            .with_amend_latency_to_md_ms(4)
             .with_fill_delta_vs_md_ms(-5)
             .validate()
             .unwrap_err()
             .to_string()
-            .contains("modify_latency_to_md_ms")
+            .contains("amend_latency_to_md_ms")
     );
     assert!(
         OrderBookExchangeSimulatorConfig::new(5, 5)
@@ -1230,7 +1230,7 @@ fn replace_request(timestamp: Timestamp, price: f64, post_only: bool) -> Replace
 }
 
 #[test]
-fn replace_accepts_when_market_data_reaches_modify_latency() {
+fn replace_accepts_when_market_data_reaches_amend_latency() {
     let mut simulator = simulator_with_resting_bid(5);
     let parent = InternalOrderId::from("local-1");
     let child = InternalOrderId::from("local-2");
@@ -1305,7 +1305,7 @@ fn replace_of_a_filled_order_rejects_only_the_new_order() {
 /// A Crystal bid print is sized in quote, so 300 MON at 0.02108 normalizes to
 /// 6.324 / 0.02108 = 299.99999999999994. Trading through our bid for 300, it
 /// fills all 300 and says so, or the order manager keeps the order open on
-/// the 5.7e-14 left and the modify it was waiting on never resolves.
+/// the 5.7e-14 left and the amend it was waiting on never resolves.
 #[test]
 fn fill_leaving_only_float_noise_reports_the_whole_order() {
     let mut simulator = simulator(0, 0);
@@ -1384,7 +1384,7 @@ fn post_only_replace_that_would_cross_leaves_the_parent_resting() {
 fn cancel_of_the_new_order_before_its_replace_arrives_cancels_both() {
     let mut simulator = OrderBookExchangeSimulator::new(
         "KURU1.MONUSDC",
-        OrderBookExchangeSimulatorConfig::new(0, 1).with_modify_latency_to_md_ms(5),
+        OrderBookExchangeSimulatorConfig::new(0, 1).with_amend_latency_to_md_ms(5),
     );
     simulator
         .submit_order(
@@ -2295,11 +2295,11 @@ fn a_book_crossing_itself_fills_nothing() {
 
 /// A simulator for `instrument` with a resting bid `local-1` for 10 at 99,
 /// on a book of a bid at 100 and an ask at 101 where it is a level venue.
-fn resting_bid_on(instrument: &str, modify_latency_to_md_ms: u64) -> OrderBookExchangeSimulator {
+fn resting_bid_on(instrument: &str, amend_latency_to_md_ms: u64) -> OrderBookExchangeSimulator {
     let mut simulator = OrderBookExchangeSimulator::new(
         instrument,
         OrderBookExchangeSimulatorConfig::new(0, 1)
-            .with_modify_latency_to_md_ms(modify_latency_to_md_ms),
+            .with_amend_latency_to_md_ms(amend_latency_to_md_ms),
     );
     simulator.on_market_data_update(&MarketDataUpdate::book_snapshot(BookSnapshot::new(
         MS,
@@ -2351,7 +2351,7 @@ fn canceled(internal_order_id: &str, timestamp: Timestamp) -> OrderEvent {
     }
 }
 
-/// KURU2 and Hyperliquid cancel the order a modify replaces even when the
+/// KURU2 and Hyperliquid cancel the order an amend replaces even when the
 /// post-only replacement would cross and does not rest (KURU2's in-place
 /// replace deletes the old order; Hyperliquid measured on testnet).
 #[test]
@@ -2400,7 +2400,7 @@ fn a_replace_that_would_cross_cancels_the_parent_on_kuru2_and_hyperliquid() {
     }
 }
 
-/// On Hyperliquid a modify can name the new order of a modify still on its
+/// On Hyperliquid an amend can name the new order of an amend still on its
 /// way; both reach the book in the order sent.
 #[test]
 fn a_hyperliquid_replace_can_name_the_new_order_of_a_pending_replace() {
@@ -2450,7 +2450,7 @@ fn a_hyperliquid_replace_can_name_the_new_order_of_a_pending_replace() {
     );
 }
 
-/// Elsewhere the order a modify names must be on the book when it is sent.
+/// Elsewhere the order an amend names must be on the book when it is sent.
 #[test]
 fn a_replace_of_a_pending_replace_is_refused_where_the_venue_does_not_pipeline() {
     let instrument = "CRYSTAL.MONUSDC";
@@ -2473,7 +2473,7 @@ fn a_replace_of_a_pending_replace_is_refused_where_the_venue_does_not_pipeline()
     );
 }
 
-/// A cancel of the last new order in a chain of pending modifies cancels the
+/// A cancel of the last new order in a chain of pending amends cancels the
 /// chain: none of them reaches the book, and the resting order goes too.
 #[test]
 fn a_cancel_of_a_pending_replace_chain_cancels_every_order_in_it() {
@@ -2515,7 +2515,7 @@ fn a_cancel_of_a_pending_replace_chain_cancels_every_order_in_it() {
 fn accepted_replace_drops_pending_cancel_for_parent() {
     let mut simulator = OrderBookExchangeSimulator::new(
         "KURU1.MONUSDC",
-        OrderBookExchangeSimulatorConfig::new(0, 5).with_modify_latency_to_md_ms(1),
+        OrderBookExchangeSimulatorConfig::new(0, 5).with_amend_latency_to_md_ms(1),
     );
     let parent = InternalOrderId::from("local-1");
     let child = InternalOrderId::from("local-2");
@@ -2557,7 +2557,7 @@ fn rejected_post_only_replace_dropping_parent_clears_pending_cancels_for_both() 
     let instrument = "KURU2.MONUSDC";
     let mut simulator = OrderBookExchangeSimulator::new(
         instrument,
-        OrderBookExchangeSimulatorConfig::new(0, 5).with_modify_latency_to_md_ms(1),
+        OrderBookExchangeSimulatorConfig::new(0, 5).with_amend_latency_to_md_ms(1),
     );
     let parent = InternalOrderId::from("local-1");
     let child = InternalOrderId::from("local-2");
@@ -2611,7 +2611,7 @@ fn rejected_post_only_replace_dropping_parent_clears_pending_cancels_for_both() 
 fn rejected_post_only_replace_keeping_parent_clears_pending_cancel_for_child() {
     let mut simulator = OrderBookExchangeSimulator::new(
         "KURU1.MONUSDC",
-        OrderBookExchangeSimulatorConfig::new(0, 5).with_modify_latency_to_md_ms(1),
+        OrderBookExchangeSimulatorConfig::new(0, 5).with_amend_latency_to_md_ms(1),
     );
     let parent = InternalOrderId::from("local-1");
     let child = InternalOrderId::from("local-2");
@@ -2661,7 +2661,7 @@ fn rejected_post_only_replace_keeping_parent_clears_pending_cancel_for_child() {
 fn rejected_replace_with_gone_parent_clears_pending_cancel_for_child() {
     let mut simulator = OrderBookExchangeSimulator::new(
         "KURU1.MONUSDC",
-        OrderBookExchangeSimulatorConfig::new(0, 5).with_modify_latency_to_md_ms(2),
+        OrderBookExchangeSimulatorConfig::new(0, 5).with_amend_latency_to_md_ms(2),
     );
     let parent = InternalOrderId::from("local-1");
     let child = InternalOrderId::from("local-2");
@@ -2703,7 +2703,7 @@ fn rejected_replace_with_gone_parent_clears_pending_cancel_for_child() {
 fn replaced_order_uses_unified_order_sequence_for_same_price_queue_priority() {
     let mut simulator = OrderBookExchangeSimulator::new(
         "KURU1.MONUSDC",
-        OrderBookExchangeSimulatorConfig::new(5, 1).with_modify_latency_to_md_ms(1),
+        OrderBookExchangeSimulatorConfig::new(5, 1).with_amend_latency_to_md_ms(1),
     );
     let parent = InternalOrderId::from("parent");
     let replaced = InternalOrderId::from("replaced");

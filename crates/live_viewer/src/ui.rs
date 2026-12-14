@@ -4,6 +4,7 @@
 
 use anyhow::{Context, Result};
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::sync::LazyLock;
@@ -31,7 +32,8 @@ const PARTS: &[Part] = &[
 <link rel="icon" type="image/png" sizes="32x32" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAABE0lEQVR4AexUsQqCUBS9CjVUEP1AQy0tNbSUEE19QHu/V3N9QGN/0OLiFoQgRKtS9o4pPF/P1EF0uOLRe73n3Xs44DX3x1dYJ0yq+WIB7AA70GwHRkOi3dbMBOryGlnOjRR3vTDksjbOdADNrXlmOWqGOnhIlmL4eJge2G6h8h/aCd0OkSUNd72QVPhBGHUGb7MyqCfOqBz0mU4MArLEaAWgWdRdPGwnpPPlF7YjivHteqTl3O5EMyEAGPRjsvLSCpA5fiBn5eIiZ3MFlBtZns0C2AF2oJkOFFkgQbyK8efLMfIy0DrweBIdTu8IV/u789WmWMUJB7FaR46zCQfrGt9UaAWopCpzFsAOsAOVO5D3C38AAAD//7CYR9cAAAAGSURBVAMAZiTbIbnOIQcAAAAASUVORK5CYII=">
 <script>
 try {
-  const theme = localStorage.getItem("live-viewer-theme") ?? localStorage.getItem("market-data-viewer-theme");
+  const theme = new URLSearchParams(location.search).get("theme")
+    ?? localStorage.getItem("live-viewer-theme") ?? localStorage.getItem("market-data-viewer-theme");
   if (theme === "light" || theme === "dark") document.documentElement.dataset.theme = theme;
 } catch (_) { /* Storage can be unavailable in private browser contexts. */ }
 </script>
@@ -81,11 +83,29 @@ pub(crate) fn render_index_html<'a>(
     page: &'a str,
     read_only: bool,
     embedded_control_token: Option<&str>,
+    can_save_layout: bool,
+    trade_account: Option<&str>,
+    restart_units: &BTreeMap<String, String>,
 ) -> Cow<'a, str> {
-    if !read_only && embedded_control_token.is_none() {
+    if !read_only
+        && embedded_control_token.is_none()
+        && !can_save_layout
+        && trade_account.is_none()
+        && restart_units.is_empty()
+    {
         return Cow::Borrowed(page);
     }
     let mut rendered = page.to_owned();
+    if can_save_layout {
+        rendered = rendered.replacen("id=\"save-layout\" hidden", "id=\"save-layout\"", 1);
+    }
+    if let Some(account) = trade_account {
+        rendered = rendered.replacen(
+            "id=\"trade-mode\" hidden",
+            &format!("id=\"trade-mode\" data-account=\"{account}\""),
+            1,
+        );
+    }
     if read_only {
         rendered = rendered.replacen(
             "class=\"read-only-tag\" hidden",
@@ -97,6 +117,12 @@ pub(crate) fn render_index_html<'a>(
         && let Some(token) = embedded_control_token
     {
         let meta = format!("<meta name=\"live-viewer-control-token\" content=\"{token}\">\n</head>");
+        rendered = rendered.replacen("</head>", &meta, 1);
+    }
+    if !read_only && !restart_units.is_empty() {
+        // The IDs have been validated by the configuration parser.
+        let ids = restart_units.keys().map(String::as_str).collect::<Vec<_>>().join(",");
+        let meta = format!("<meta name=\"live-viewer-restart-strategies\" content=\"{ids}\">\n</head>");
         rendered = rendered.replacen("</head>", &meta, 1);
     }
     Cow::Owned(rendered)

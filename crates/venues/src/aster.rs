@@ -1,10 +1,32 @@
 //! Market definitions for Aster V3 USDT perpetuals.
 
+mod rest;
+mod orders;
+pub mod budget;
+mod live;
+
+pub use live::{AsterLiveConfig, connect_aster_live_venue};
+pub use rest::{AsterAccountCheck, check_perp_account};
+
 use crate::binance::{self, Category, ExchangeInfo, MarketDefinition, MarketId};
 use crate::market_rest::get_json;
 
+/// Opt in to per-symbol account sharing on a single host. Each process owns a
+/// distinct low byte of the signer's microsecond nonces.
+pub fn nonce_lane() -> Result<Option<u8>, String> {
+    match std::env::var("ASTER_NONCE_LANE") {
+        Ok(value) => value.parse::<u8>().map(Some).map_err(|_| "invalid ASTER_NONCE_LANE".into()),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(_) => Err("invalid ASTER_NONCE_LANE".into()),
+    }
+}
+
 pub const VENUE: &str = "ASTER";
 pub const REST_URL: &str = "https://fapi.asterdex.com";
+pub const PRIVATE_WS_URL: &str = "wss://fstream.asterdex.com";
+pub const CHAIN_ID: u64 = 1666;
+
+pub(crate) use rest::read_balances;
 
 pub async fn fetch_perp_definitions(
     http: &reqwest::Client,

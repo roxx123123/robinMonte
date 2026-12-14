@@ -586,6 +586,8 @@ fn is_timeout_error(error: &std::io::Error) -> bool {
 
 /// The live stream channel every recorder publishes on.
 pub const DEFAULT_CHANNEL: &str = "default";
+/// Aster top levels with native best quotes between depth updates.
+pub const ASTER_BBO_DEPTH: &str = "bbo_depth";
 /// The channel an on-chain recorder also publishes proposed blocks on.
 pub const PROPOSED_CHANNEL: &str = "proposed";
 
@@ -593,6 +595,9 @@ pub const PROPOSED_CHANNEL: &str = "proposed";
 /// carries the whole feed under its own publisher session, so a consumer
 /// reads one of them per instrument.
 pub fn live_channels(instrument: &InstrumentId) -> &'static [&'static str] {
+    if matches!(SourceExchange::from_instrument(instrument), SourceExchange::Aster) {
+        return &[DEFAULT_CHANNEL, ASTER_BBO_DEPTH];
+    }
     match SourceExchange::from_instrument(instrument).is_onchain() {
         true => &[DEFAULT_CHANNEL, PROPOSED_CHANNEL],
         false => &[DEFAULT_CHANNEL],

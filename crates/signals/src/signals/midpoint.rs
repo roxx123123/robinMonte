@@ -2,6 +2,7 @@
 //!
 //! Parameters:
 //! - `instrument`: feed instrument to observe.
+//! - `exclude_own_orders`: skip levels left empty after removing our orders.
 //!
 //! Behavior:
 //! - Subscribes to book updates for `instrument`.
@@ -87,6 +88,9 @@ impl MutableSignalState for MidpointSignal {
 }
 
 pub(crate) fn build_midpoint_signal(config: &SignalConfig) -> Result<Box<dyn Signal>, BuildError> {
+    if crate::optional_bool_param(config, "exclude_own_orders", false)? {
+        return super::microprice::build_excluding_midpoint(config);
+    }
     Ok(Box::new(MidpointSignal {
         id: required_id(config)?,
         book_update_subscriptions: vec![required_string_param(config, "instrument")?.into()],

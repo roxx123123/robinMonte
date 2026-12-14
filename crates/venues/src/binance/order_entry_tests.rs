@@ -62,11 +62,11 @@ struct FakeState {
     /// `LandedFilled`).
     next_place_ambiguous: Option<(u64, i64, String, AmbiguousPlaceOutcome)>,
     next_cancel_error: Option<(i64, String)>,
-    next_modify_error: Option<(i64, String)>,
+    next_amend_error: Option<(i64, String)>,
     next_cancel_replace_partial_fail: Option<(i64, String)>,
     /// The next USD-M `order.modify` ends the order the way Binance answers a
-    /// crossing `GTX` modify: success, with `status: CANCELED`.
-    next_modify_cancels: bool,
+    /// crossing `GTX` amend: success, with `status: CANCELED`.
+    next_amend_cancels: bool,
     /// A user data event Binance sends on the old connection just as a new
     /// one connects (a planned rotation), before the new one carries events.
     event_on_old_at_reconnect: Option<Value>,
@@ -714,14 +714,14 @@ fn process_ws_api_request(req: &Value, state: &Arc<Mutex<FakeState>>) -> Value {
         }
         "order.modify" => {
             let cloid = params["origClientOrderId"].as_str().unwrap();
-            if let Some((code, msg)) = s.next_modify_error.take() {
+            if let Some((code, msg)) = s.next_amend_error.take() {
                 if code == -5022 {
                     s.open_orders.retain(|o| o.client_order_id != cloid);
                 }
                 return json!({"id": id, "status": 400, "error": {"code": code, "msg": msg}});
             }
-            if s.next_modify_cancels {
-                s.next_modify_cancels = false;
+            if s.next_amend_cancels {
+                s.next_amend_cancels = false;
                 let Some(pos) = s
                     .open_orders
                     .iter()
@@ -900,7 +900,7 @@ fn perp_startup_refuses_hedge_mode_and_sets_leverage() {
 }
 
 #[test]
-fn spot_submit_fill_modify_and_cancel_all() {
+fn spot_submit_fill_amend_and_cancel_all() {
     let fake = FakeBinance::start(Category::Spot);
     let (mut venue, _) = spawn_live_venue_with(fake.config(Category::Spot), RecoveryLimits::default()).unwrap();
 
@@ -966,7 +966,7 @@ fn spot_submit_fill_modify_and_cancel_all() {
         other => panic!("expected Filled, got {other:?}"),
     }
 
-    // Native modify (order.cancelReplace) succeeds
+    // Native amend (order.cancelReplace) succeeds
     venue
         .replace(ReplaceOrderRequest {
             cancel: cancel("ord_1", "BINANCE.BTCUSDT", Side::Buy),
@@ -977,7 +977,7 @@ fn spot_submit_fill_modify_and_cancel_all() {
     assert!(matches!(&mod_evs[0], OrderEvent::CancelAccepted { internal_order_id, .. } if internal_order_id.as_str() == "ord_1"));
     assert!(matches!(&mod_evs[1], OrderEvent::Accepted { internal_order_id, .. } if internal_order_id.as_str() == "ord_2"));
 
-    // Modify where LIMIT_MAKER would cross: parent cancelled, child rejected with PostOnlyWouldCross
+    // Amend where LIMIT_MAKER would cross: parent cancelled, child rejected with PostOnlyWouldCross
     fake.state.lock().unwrap().next_cancel_replace_partial_fail = Some((
         -2010,
         "Order would immediately match and take.".to_owned(),
@@ -1012,7 +1012,7 @@ fn spot_submit_fill_modify_and_cancel_all() {
 }
 
 #[test]
-fn perp_modify_gtx_crossing_and_liquidation_fatal() {
+fn perp_amend_gtx_crossing_and_liquidation_fatal() {
     let fake = FakeBinance::start(Category::Perp);
     let (mut venue, _) = spawn_live_venue_with(fake.config(Category::Perp), RecoveryLimits::default()).unwrap();
 
@@ -1022,7 +1022,7 @@ fn perp_modify_gtx_crossing_and_liquidation_fatal() {
     let evs = wait_for_events(&mut venue, 1);
     assert!(matches!(&evs[0], OrderEvent::Accepted { .. }));
 
-    // In-place modify succeeds and transfers cloid/orderId to p2
+    // In-place amend succeeds and transfers cloid/orderId to p2
     venue
         .replace(ReplaceOrderRequest {
             cancel: cancel("p1", "BINANCE.BTCUSDTP", Side::Buy),
@@ -1033,8 +1033,8 @@ fn perp_modify_gtx_crossing_and_liquidation_fatal() {
     assert!(matches!(&mod_evs[0], OrderEvent::CancelAccepted { internal_order_id, .. } if internal_order_id.as_str() == "p1"));
     assert!(matches!(&mod_evs[1], OrderEvent::Accepted { internal_order_id, .. } if internal_order_id.as_str() == "p2"));
 
-    // GTX crossing on modify cancels p2 and rejects p3
-    fake.state.lock().unwrap().next_modify_error = Some((
+    // GTX crossing on amend cancels p2 and rejects p3
+    fake.state.lock().unwrap().next_amend_error = Some((
         -5022,
         "Due to the order could not be executed as maker, the Post Only order will be rejected."
             .to_owned(),
@@ -1217,7 +1217,7 @@ fn every_request_is_timed_sent_or_not() {
 }
 
 #[test]
-fn perp_modify_sends_total_orig_qty_and_handles_racing_pre_modify_fills() {
+fn perp_amend_sends_total_orig_qty_and_handles_racing_pre_amend_fills() {
     use super::orders::{BinanceOrders, classify_reject};
     use super::signing::BinanceSigner;
     use super::units::OrderUnits;
@@ -1268,7 +1268,7 @@ fn perp_modify_sends_total_orig_qty_and_handles_racing_pre_modify_fills() {
         )
         .unwrap();
 
-    // 2. Partial fill of 0.003 arrives on p1 before modify.
+    // 2. Partial fill of 0.003 arrives on p1 before amend.
     let _ = orders
         .on_perp_stream_event(
             &json!({
@@ -1299,7 +1299,7 @@ fn perp_modify_sends_total_orig_qty_and_handles_racing_pre_modify_fills() {
     assert_eq!(mod_json["method"], "order.modify");
     assert_eq!(mod_json["params"]["quantity"], "0.008");
 
-    // 4. A racing pre-modify fill of 0.002 arrives on p1 BEFORE the WS modify reply.
+    // 4. A racing pre-amend fill of 0.002 arrives on p1 BEFORE the WS amend reply.
     let _ = orders
         .on_perp_stream_event(
             &json!({
@@ -1314,7 +1314,7 @@ fn perp_modify_sends_total_orig_qty_and_handles_racing_pre_modify_fills() {
         )
         .unwrap();
 
-    // 5. Modify reply arrives reporting origQty=0.008, executedQty=0.006 (a 3rd
+    // 5. Amend reply arrives reporting origQty=0.008, executedQty=0.006 (a 3rd
     //    fill of 0.001 already executed on the exchange but is delayed on fstream).
     let mod_evs = orders
         .on_ws_reply(
@@ -1402,7 +1402,7 @@ fn perp_modify_sends_total_orig_qty_and_handles_racing_pre_modify_fills() {
 }
 
 #[test]
-fn perp_in_flight_modify_during_recovery_queries_parent_only_and_rejects_child() {
+fn perp_in_flight_amend_during_recovery_queries_parent_only_and_rejects_child() {
     use super::orders::{BinanceOrders, RestOrderStatus};
     use super::signing::BinanceSigner;
     use super::units::OrderUnits;
@@ -1448,7 +1448,7 @@ fn perp_in_flight_modify_during_recovery_queries_parent_only_and_rejects_child()
         )
         .unwrap();
 
-    // Send modify p1 -> p2, then disconnect before reply arrives.
+    // Send amend p1 -> p2, then disconnect before reply arrives.
     let _ = orders
         .prepare_replace(
             &ReplaceOrderRequest {
@@ -1536,12 +1536,12 @@ fn resting_order(fake: &FakeBinance) -> (String, u64) {
     (order.client_order_id.clone(), order.order_id)
 }
 
-/// Binance answers a `GTX` modify whose new price would cross with success
+/// Binance answers a `GTX` amend whose new price would cross with success
 /// and `status: CANCELED` (measured on USD-M testnet), not `-5022`: the
 /// parent is cancelled and the child is refused as post-only, as simulation
 /// has it.
 #[test]
-fn perp_modify_that_would_cross_comes_back_cancelled() {
+fn perp_amend_that_would_cross_comes_back_cancelled() {
     let fake = FakeBinance::start(Category::Perp);
     let (mut venue, _) =
         spawn_live_venue_with(fake.config(Category::Perp), RecoveryLimits::default()).unwrap();
@@ -1561,7 +1561,7 @@ fn perp_modify_that_would_cross_comes_back_cancelled() {
     ));
     let (cloid, oid) = resting_order(&fake);
 
-    fake.state.lock().unwrap().next_modify_cancels = true;
+    fake.state.lock().unwrap().next_amend_cancels = true;
     venue
         .replace(ReplaceOrderRequest {
             cancel: cancel("p1", "BINANCE.BTCUSDTP", Side::Buy),
@@ -1598,9 +1598,9 @@ fn perp_modify_that_would_cross_comes_back_cancelled() {
 }
 
 /// `-5027` ("No need to modify the order") means the requested order already
-/// rests, so the child takes it over as from a successful modify.
+/// rests, so the child takes it over as from a successful amend.
 #[test]
-fn perp_modify_with_nothing_to_change_hands_the_order_to_the_child() {
+fn perp_amend_with_nothing_to_change_hands_the_order_to_the_child() {
     let fake = FakeBinance::start(Category::Perp);
     let (mut venue, _) =
         spawn_live_venue_with(fake.config(Category::Perp), RecoveryLimits::default()).unwrap();
@@ -1619,7 +1619,7 @@ fn perp_modify_with_nothing_to_change_hands_the_order_to_the_child() {
         OrderEvent::Accepted { .. }
     ));
 
-    fake.state.lock().unwrap().next_modify_error =
+    fake.state.lock().unwrap().next_amend_error =
         Some((-5027, "No need to modify the order.".to_owned()));
     venue
         .replace(ReplaceOrderRequest {
@@ -1722,10 +1722,10 @@ fn rotation_applies_a_fill_sent_on_the_old_connection() {
 }
 
 /// USD-M orders for `BTCUSDT` (step 0.001) with one resting order `p1` of
-/// `qty`, Binance `orderId` 500, and a modify of it to `p2` for `child_qty`
+/// `qty`, Binance `orderId` 500, and an amend of it to `p2` for `child_qty`
 /// sent but unanswered. Returns the orders, the shared `clientOrderId`, and
-/// the modify's request ID.
-fn perp_orders_with_modify_in_flight(
+/// the amend's request ID.
+fn perp_orders_with_amend_in_flight(
     qty: f64,
     child_qty: f64,
 ) -> (super::orders::BinanceOrders, String, Value) {
@@ -1772,7 +1772,7 @@ fn perp_orders_with_modify_in_flight(
         )
         .unwrap();
     assert_eq!(accepted.len(), 1);
-    let modify = orders
+    let amend = orders
         .prepare_replace(
             &ReplaceOrderRequest {
                 cancel: cancel("p1", "BINANCE.BTCUSDTP", Side::Buy),
@@ -1782,8 +1782,8 @@ fn perp_orders_with_modify_in_flight(
             1_700_000_000_010,
         )
         .unwrap();
-    let modify: Value = serde_json::from_str(&modify.payload).unwrap();
-    (orders, cloid, modify["id"].clone())
+    let amend: Value = serde_json::from_str(&amend.payload).unwrap();
+    (orders, cloid, amend["id"].clone())
 }
 
 fn perp_update(cloid: &str, x: &str, status: &str, last: &str, cum: &str, total: &str, trade: i64) -> Value {
@@ -1817,12 +1817,12 @@ fn summary(events: &[crate::worker::VenueEvent]) -> Vec<String> {
         .collect()
 }
 
-/// The stream's `AMENDMENT` can arrive before the modify's reply. The order is
+/// The stream's `AMENDMENT` can arrive before the amend's reply. The order is
 /// the child's from then on, so a fill that completes the shrunk order ends
 /// the child, and the late reply does not accept it again.
 #[test]
-fn perp_amendment_before_the_modify_reply_hands_the_order_to_the_child() {
-    let (mut orders, cloid, modify_id) = perp_orders_with_modify_in_flight(0.010, 0.004);
+fn perp_amendment_before_the_amend_reply_hands_the_order_to_the_child() {
+    let (mut orders, cloid, amend_id) = perp_orders_with_amend_in_flight(0.010, 0.004);
     let amended = orders
         .on_perp_stream_event(&perp_update(&cloid, "AMENDMENT", "NEW", "0", "0", "0.004", 0), 4_000)
         .unwrap();
@@ -1836,7 +1836,7 @@ fn perp_amendment_before_the_modify_reply_hands_the_order_to_the_child() {
     assert_eq!(summary(&filled), ["Filled p2 0.004 left_book=true"]);
     let late_reply = orders
         .on_ws_reply(
-            &json!({"id": modify_id, "status": 200, "result": {
+            &json!({"id": amend_id, "status": 200, "result": {
                 "orderId": 500, "origQty": "0.004", "executedQty": "0", "status": "NEW",
                 "updateTime": 1_700_000_000_015u64
             }}),
@@ -1848,11 +1848,11 @@ fn perp_amendment_before_the_modify_reply_hands_the_order_to_the_child() {
 }
 
 /// Without an `AMENDMENT` first, a fill past the parent's size shows Binance
-/// applied a size-increasing modify, so it goes to the child rather than
+/// applied a size-increasing amend, so it goes to the child rather than
 /// overfilling the parent.
 #[test]
-fn perp_fill_past_the_parent_size_lands_on_the_modify_child() {
-    let (mut orders, cloid, modify_id) = perp_orders_with_modify_in_flight(0.004, 0.010);
+fn perp_fill_past_the_parent_size_lands_on_the_amend_child() {
+    let (mut orders, cloid, amend_id) = perp_orders_with_amend_in_flight(0.004, 0.010);
     let events = orders
         .on_perp_stream_event(
             &perp_update(&cloid, "TRADE", "PARTIALLY_FILLED", "0.006", "0.006", "0.010", 202),
@@ -1865,7 +1865,7 @@ fn perp_fill_past_the_parent_size_lands_on_the_modify_child() {
     );
     let late_reply = orders
         .on_ws_reply(
-            &json!({"id": modify_id, "status": 200, "result": {
+            &json!({"id": amend_id, "status": 200, "result": {
                 "orderId": 500, "origQty": "0.010", "executedQty": "0", "status": "NEW",
                 "updateTime": 1_700_000_000_015u64
             }}),
@@ -1875,7 +1875,7 @@ fn perp_fill_past_the_parent_size_lands_on_the_modify_child() {
     assert!(late_reply.is_empty(), "{:?}", summary(&late_reply));
 
     // A fill the parent could hold, with no AMENDMENT, still goes to the parent.
-    let (mut orders, cloid, _) = perp_orders_with_modify_in_flight(0.010, 0.004);
+    let (mut orders, cloid, _) = perp_orders_with_amend_in_flight(0.010, 0.004);
     let events = orders
         .on_perp_stream_event(
             &perp_update(&cloid, "TRADE", "PARTIALLY_FILLED", "0.002", "0.002", "0.010", 203),
@@ -1907,13 +1907,13 @@ fn rest_status(status: &str, orig_qty: &str) -> super::orders::RestOrderStatus {
     }
 }
 
-/// A modify that shrank the order went through during a disconnect and the
+/// An amend that shrank the order went through during a disconnect and the
 /// smaller order filled. Recovery books the fills on the parent, which no fill
 /// shows complete, so the `FILLED` status ends it rather than leaving the
 /// strategy thinking it rests.
 #[test]
-fn recovery_ends_an_order_a_hidden_modify_shrank_and_filled() {
-    let (mut orders, _, _) = perp_orders_with_modify_in_flight(0.010, 0.004);
+fn recovery_ends_an_order_a_hidden_amend_shrank_and_filled() {
+    let (mut orders, _, _) = perp_orders_with_amend_in_flight(0.010, 0.004);
     let (settle_as, events) =
         orders.resolve_rest_status(&InternalOrderId::from("p1"), &rest_status("FILLED", "0.004"), 4_000);
     assert_eq!(settle_as.as_str(), "p1");
@@ -1925,18 +1925,18 @@ fn recovery_ends_an_order_a_hidden_modify_shrank_and_filled() {
         summary(&settled),
         [
             "CancelAccepted p1",
-            "Rejected p2 NotSent(\"modify interrupted by reconnect\")"
+            "Rejected p2 NotSent(\"amend interrupted by reconnect\")"
         ]
     );
     assert!(!orders.has_open_orders());
 }
 
-/// A modify that grew the order went through during a disconnect. The order
-/// query shows a total only the modify could set, so the order is the child's
+/// An amend that grew the order went through during a disconnect. The order
+/// query shows a total only the amend could set, so the order is the child's
 /// before trade settlement, and fills past the parent's size land on it.
 #[test]
-fn recovery_hands_an_order_a_hidden_modify_grew_to_the_child() {
-    let (mut orders, _, _) = perp_orders_with_modify_in_flight(0.004, 0.010);
+fn recovery_hands_an_order_a_hidden_amend_grew_to_the_child() {
+    let (mut orders, _, _) = perp_orders_with_amend_in_flight(0.004, 0.010);
     let (settle_as, events) = orders.resolve_rest_status(
         &InternalOrderId::from("p1"),
         &rest_status("CANCELED", "0.010"),
@@ -2169,7 +2169,7 @@ fn ambiguous_place_reply_reconciles_live_when_order_landed_or_missing() {
 }
 
 #[test]
-fn ambiguous_cancel_modify_and_cancel_all_replies_trigger_recovery() {
+fn ambiguous_cancel_amend_and_cancel_all_replies_trigger_recovery() {
     // 1. order.cancel 503 -> no CancelRejected, requests recovery.
     let mut orders = spot_orders_machine();
     let place = orders
@@ -2373,7 +2373,7 @@ fn ambiguous_cancel_modify_and_cancel_all_replies_trigger_recovery() {
     assert!(orders.take_needs_recovery().is_some());
 
     // 3. Perp order.modify with 503 -> no rollback, requests recovery.
-    let (mut perp_orders, _, mod_id) = perp_orders_with_modify_in_flight(0.010, 0.004);
+    let (mut perp_orders, _, mod_id) = perp_orders_with_amend_in_flight(0.010, 0.004);
     let events = perp_orders
         .on_ws_reply(
             &json!({"id": mod_id, "status": 503, "error": {"code": -1007, "msg": "Timeout"}}),

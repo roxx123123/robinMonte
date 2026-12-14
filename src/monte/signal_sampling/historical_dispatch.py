@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from monte.project_time import PROJECT_TIMEZONE
 import json
 from pathlib import Path
 import re
@@ -195,12 +196,12 @@ def build_signal_sampling_plan(
 
     counts_by_server = {server.name: 0 for server in config.servers}
     shards: list[DispatchShard] = []
-    for shard_start, shard_end in split_by_utc_day(start_ns, end_ns):
+    for shard_start, shard_end in split_by_project_day(start_ns, end_ns):
         key = PartitionKey(
             exchange=exchange,
             instrument=market_instrument,
             channel=channel,
-            date=utc_date(shard_start),
+            date=project_date(shard_start),
         )
         if not allow_missing_manifests and not partition_manifest_exists(
             config.catalog_root, key
@@ -324,21 +325,21 @@ def format_timestamp_ns(timestamp_ns: int) -> str:
     return f"{timestamp:%Y-%m-%dT%H:%M:%S}.{nanoseconds:09d}Z"
 
 
-def split_by_utc_day(start_ns: int, end_ns: int) -> list[tuple[int, int]]:
+def split_by_project_day(start_ns: int, end_ns: int) -> list[tuple[int, int]]:
     if start_ns >= end_ns:
         raise ValueError("start_ns must be before end_ns")
     shards: list[tuple[int, int]] = []
     current = start_ns
     while current < end_ns:
-        next_midnight = _next_utc_midnight_ns(current)
+        next_midnight = _next_project_midnight_ns(current)
         shard_end = min(end_ns, next_midnight)
         shards.append((current, shard_end))
         current = shard_end
     return shards
 
 
-def utc_date(timestamp_ns: int) -> str:
-    return datetime.fromtimestamp(timestamp_ns // NS_PER_SECOND, UTC).date().isoformat()
+def project_date(timestamp_ns: int) -> str:
+    return datetime.fromtimestamp(timestamp_ns // NS_PER_SECOND, PROJECT_TIMEZONE).date().isoformat()
 
 
 def partition_manifest_exists(catalog_root: Path | None, key: PartitionKey) -> bool:
@@ -557,8 +558,8 @@ def _instrument_from_spec(spec: JsonObject) -> str:
     )
 
 
-def _next_utc_midnight_ns(timestamp_ns: int) -> int:
-    return (timestamp_ns // NS_PER_DAY + 1) * NS_PER_DAY
+def _next_project_midnight_ns(timestamp_ns: int) -> int:
+    return ((timestamp_ns + NS_PER_DAY // 3) // NS_PER_DAY + 1) * NS_PER_DAY - NS_PER_DAY // 3
 
 
 def _manifest_candidates(root: Path, key: PartitionKey) -> list[Path]:

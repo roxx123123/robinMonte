@@ -624,9 +624,9 @@ fn simulator_configs(
             simulator.submit_latency_to_md_ms,
             simulator.cancel_latency_to_md_ms,
         )
-        .with_modify_latency_to_md_ms(
+        .with_amend_latency_to_md_ms(
             simulator
-                .modify_latency_to_md_ms
+                .amend_latency_to_md_ms
                 .unwrap_or(simulator.cancel_latency_to_md_ms),
         )
         .with_fill_delta_vs_md_ms(simulator.fill_delta_vs_md_ms)
@@ -652,13 +652,34 @@ fn replay_from_spec(
     init_ns: Timestamp,
     end_ns: Timestamp,
 ) -> Result<HistoricalReplayRun> {
-    Ok(HistoricalReplayRun::new(
-        HistoricalMarketDataReader::new(Some(spec.market_data_root.clone()))?,
-        spec.instruments.clone(),
-        init_ns,
-        end_ns,
-    )?
-    .with_end_coverage_required())
+    let mut reader = HistoricalMarketDataReader::new(Some(spec.market_data_root.clone()))?;
+    let mut sources = BTreeMap::new();
+    for case in &spec.strategy_cases {
+        for feed in &case.strategy.feeds {
+            let Some(id) = feed
+                .params
+                .get("instrument")
+                .and_then(serde_json::Value::as_str)
+            else {
+                continue;
+            };
+            let instrument = InstrumentId::from(id);
+            let native = case.strategy.native_bbo_feeds.contains(&instrument);
+            if sources
+                .insert(id, native)
+                .is_some_and(|old| old != native)
+            {
+                bail!("conflicting native_bbo settings for shared feed {id}");
+            }
+            if native {
+                reader = reader.with_bbo_instrument(instrument);
+            }
+        }
+    }
+    Ok(
+        HistoricalReplayRun::new(reader, spec.instruments.clone(), init_ns, end_ns)?
+            .with_end_coverage_required(),
+    )
 }
 
 /// The timelines the run's simulators match on; see `SimulatorTimeline`.

@@ -7,11 +7,28 @@
 
 use crate::InstrumentId;
 
-/// Whether a Quoter can reprice with a modify (`price_change_mode: modify`):
+/// Two price/quantity transitions on one exchange ID. Only strictly defensive
+/// changes with non-increasing size can overlap. Inputs are on the venue grid.
+pub fn aster_outward_chain(
+    side: crate::Side,
+    confirmed: (f64, f64),
+    pending: (f64, f64),
+    target: (f64, f64),
+) -> bool {
+    let valid = |(p, q): (f64, f64)| p.is_finite() && q.is_finite() && p > 0.0 && q > 0.0;
+    valid(confirmed) && valid(pending) && valid(target)
+        && confirmed.1 >= pending.1 && pending.1 >= target.1
+        && match side {
+            crate::Side::Buy => confirmed.0 > pending.0 && pending.0 > target.0,
+            crate::Side::Sell => confirmed.0 < pending.0 && pending.0 < target.0,
+        }
+}
+
+/// Whether a Quoter can reprice with an amend (`price_change_mode: amend`):
 /// one request that cancels the resting order and rests a new one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ModifySupport {
-    /// No native modify. Sent as a cancel and a separate submit, a modify of
+pub enum AmendSupport {
+    /// No native amend. Sent as a cancel and a separate submit, an amend of
     /// an order that has just filled would still rest the new order.
     Unsupported,
     /// Only for a post-only order (KURU2: one in-place `replaceBySlotPacked`).
@@ -19,16 +36,18 @@ pub enum ModifySupport {
     Supported,
 }
 
-/// Whether a modify can be sent while an earlier modify of the same order is
+/// Whether an amend can be sent while an earlier amend of the same order is
 /// still unanswered, naming the order the earlier one creates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ModifyPipelining {
-    /// The order manager waits for each modify's answer before sending another.
+pub enum AmendPipelining {
+    /// Two outstanding changes on a stable venue ID, confirmed by the private stream.
+    Two,
+    /// The order manager waits for each amend's answer before sending another.
     None,
-    /// The venue applies a modify to whichever order holds the named client
-    /// order ID when it arrives, but may apply modifies sent together out of
+    /// The venue applies an amend to whichever order holds the named client
+    /// order ID when it arrives, but may apply amends sent together out of
     /// order (Hyperliquid, measured on testnet). With a new client order ID per
-    /// order, a modify that overtakes the one it names finds no order and is
+    /// order, an amend that overtakes the one it names finds no order and is
     /// refused, rather than leaving an older price resting. The simulator
     /// applies them in the order sent.
     Unordered,
@@ -38,25 +57,25 @@ pub enum ModifyPipelining {
 pub struct VenueCapabilities {
     /// Whether the adapter names each order by an ID it assigns before
     /// sending it (a client order ID: Crystal's cloid, HelloTrade's trader
-    /// order ID, Hyperliquid's cloid), and the venue takes cancels and modifies
+    /// order ID, Hyperliquid's cloid), and the venue takes cancels and amends
     /// by that ID. Elsewhere orders are named by an ID only the venue's ack
     /// provides. An adapter on a venue marked `true` must set the ID on every
     /// order, since the strategy relies on it:
     ///
     /// - an order can be cancelled before its ack ([`Self::cancels_before_ack`]);
-    /// - with [`ModifyPipelining`], a modify can name the new order of an
-    ///   unanswered modify, which keeps the same ID
-    ///   ([`Self::pipelines_modifies`]).
+    /// - with [`AmendPipelining`], an amend can name the new order of an
+    ///   unanswered amend, which keeps the same ID
+    ///   ([`Self::pipelines_amends`]).
     ///
     /// KURU2's `bytes32 clientOrderId` does not count: it is one value per
     /// call, for log correlation, and cancels name the book's order ID.
     pub client_order_ids: bool,
-    pub modify: ModifySupport,
-    /// When a modify's new order is refused (a post-only order that would
+    pub amend: AmendSupport,
+    /// When an amend's new order is refused (a post-only order that would
     /// cross), whether the old order stays resting. `false` means the venue
     /// cancels the old order anyway.
-    pub rejected_modify_keeps_parent: bool,
-    pub modify_pipelining: ModifyPipelining,
+    pub rejected_amend_keeps_parent: bool,
+    pub amend_pipelining: AmendPipelining,
     /// Whether the venue refuses resting orders that could take liquidity, so
     /// a Quoter must be post-only.
     pub requires_post_only: bool,
@@ -92,15 +111,19 @@ pub struct VenueCapabilities {
     /// - Scope it to the instrument. A venue whose only cancel-all spans the
     ///   account would also take the account's orders on other instruments.
     pub cancel_all: bool,
+    /// Whether a cancellation can be sent again before the order ends.
+    pub repeats_pending_cancel: bool,
+    /// Whether reduce-only orders are exempt from the minimum notional.
+    pub reduce_only_skips_min_notional: bool,
 }
 
 impl VenueCapabilities {
-    /// Whether a Quoter with this `post_only` may use `price_change_mode: modify`.
-    pub fn allows_modify(&self, post_only: bool) -> bool {
-        match self.modify {
-            ModifySupport::Unsupported => false,
-            ModifySupport::PostOnlyOnly => post_only,
-            ModifySupport::Supported => true,
+    /// Whether a Quoter with this `post_only` may use `price_change_mode: amend`.
+    pub fn allows_amend(&self, post_only: bool) -> bool {
+        match self.amend {
+            AmendSupport::Unsupported => false,
+            AmendSupport::PostOnlyOnly => post_only,
+            AmendSupport::Supported => true,
         }
     }
 
@@ -109,13 +132,13 @@ impl VenueCapabilities {
         self.client_order_ids
     }
 
-    /// Whether an order whose own modify is unanswered can be modified again:
-    /// the venue takes modifies, names orders by client order ID, and applies
-    /// a modify to whichever order holds that ID.
-    pub fn pipelines_modifies(&self) -> bool {
+    /// Whether an order whose own amend is unanswered can be amended again:
+    /// the venue takes amends, names orders by client order ID, and applies
+    /// an amend to whichever order holds that ID.
+    pub fn pipelines_amends(&self) -> bool {
         self.client_order_ids
-            && self.modify != ModifySupport::Unsupported
-            && self.modify_pipelining != ModifyPipelining::None
+            && self.amend != AmendSupport::Unsupported
+            && self.amend_pipelining != AmendPipelining::None
     }
 }
 
@@ -123,12 +146,14 @@ impl VenueCapabilities {
 /// keeps its general behavior.
 const NO_ADAPTER: VenueCapabilities = VenueCapabilities {
     client_order_ids: true,
-    modify: ModifySupport::Supported,
-    rejected_modify_keeps_parent: true,
-    modify_pipelining: ModifyPipelining::None,
+    amend: AmendSupport::Supported,
+    rejected_amend_keeps_parent: true,
+    amend_pipelining: AmendPipelining::None,
     requires_post_only: false,
     fills_report_fees: true,
     cancel_all: false,
+    repeats_pending_cancel: false,
+    reduce_only_skips_min_notional: false,
 };
 
 /// The rules of `venue`, a venue ID as instrument IDs spell it (`KURU2`,
@@ -140,10 +165,10 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
         .map_or(venue, |(_, new)| new);
     match venue {
         // Kuru's first protocol (retired) cancelled by the book's order ID,
-        // and its adapter had no modify.
+        // and its adapter had no amend.
         "KURU1" => VenueCapabilities {
             client_order_ids: false,
-            modify: ModifySupport::Unsupported,
+            amend: AmendSupport::Unsupported,
             ..NO_ADAPTER
         },
         // KURU2 cancels by the book's order ID, which only the ack provides. A
@@ -155,8 +180,8 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
         // answers only `BROADCAST`, so no cancel-all: cancels go as packed ops.
         "KURU2" => VenueCapabilities {
             client_order_ids: false,
-            modify: ModifySupport::PostOnlyOnly,
-            rejected_modify_keeps_parent: false,
+            amend: AmendSupport::PostOnlyOnly,
+            rejected_amend_keeps_parent: false,
             ..NO_ADAPTER
         },
         // `replaceOrder` keeps the parent's cloid, assigned before sending. No
@@ -172,36 +197,36 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
             requires_post_only: true,
             ..NO_ADAPTER
         },
-        // The trader order ID is assigned before sending; no modify. A signed
+        // The trader order ID is assigned before sending; no amend. A signed
         // `cancelAll` with `targetScope` `Instrument` cancels the instrument,
         // and each order it removes gets its own `Cancelled` report (measured
         // on mainnet by `live_deployment_reports_each_order_a_cancel_all_removes`).
         // Execution reports carry no fee.
         "HELLOTRADE" => VenueCapabilities {
-            modify: ModifySupport::Unsupported,
+            amend: AmendSupport::Unsupported,
             fills_report_fees: false,
             cancel_all: true,
             ..NO_ADAPTER
         },
         // Orders are named by client order ID (cloid), assigned before
-        // sending, and cancelled by it. A modify names the old order by cloid
+        // sending, and cancelled by it. An amend names the old order by cloid
         // and gives the new one its own, so it finds the order an earlier
-        // unanswered modify created; one that overtakes the modify it names is
+        // unanswered amend created; one that overtakes the amend it names is
         // refused rather than misapplied. A post-only replacement that would
         // cross cancels the old order and rests nothing (measured on testnet).
         // No cancel-all: `cancel` and `cancelByCloid` name each order, and
         // `scheduleCancel` is a dead man's switch, not an immediate cancel.
         "HYPERLIQUID" => VenueCapabilities {
-            rejected_modify_keeps_parent: false,
-            modify_pipelining: ModifyPipelining::Unordered,
+            rejected_amend_keeps_parent: false,
+            amend_pipelining: AmendPipelining::Unordered,
             ..NO_ADAPTER
         },
         // Orders are named by client order index, assigned before sending;
         // cancels take it (docs.lighter.xyz, Signing Transactions: "Cancel
-        // and modify accept either your client_order_index or the
+        // and amend accept either your client_order_index or the
         // exchange-assigned order_index"), and the API key's transactions run
         // in nonce order, so a cancel can follow its order before the ack.
-        // The adapter sends no modify: `ModifyOrder` keeps the order's index
+        // The adapter sends no amend: `AmendOrder` keeps the order's index
         // rather than giving the new order its own, and on a Standard account
         // it waits out the same 300 ms as a cancel. Resting orders need not be
         // post-only. Each trade carries its maker or taker fee rate (in
@@ -210,21 +235,21 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
         // order it removes as `canceled` (pinned on mainnet by
         // `live_venue_reports_each_order_a_cancel_all_removes`).
         "LIGHTER" => VenueCapabilities {
-            modify: ModifySupport::Unsupported,
+            amend: AmendSupport::Unsupported,
             cancel_all: true,
             ..NO_ADAPTER
         },
         // Orders are named by `cl_ord_id` (32-char hex Short UUID), assigned
         // before sending, and cancelled by it on WS v2 `cancel_order` and REST
         // `CancelOrder` (docs.kraken.com, Spot WebSocket v2). The adapter sends
-        // no modify: `amend_order` edits in place under the same order ID and
+        // no amend: `amend_order` edits in place under the same order ID and
         // total quantity, while `edit_order` cancels and creates a new order by
         // Kraken's `order_id` only. Resting orders need not be post-only. Each
         // trade on the `executions` channel reports its fee in quote currency
         // (every order sets `fee_preference` to `quote`). No cancel-all:
         // Kraken's `cancel_all` spans the entire account rather than one pair.
         "KRAKEN" => VenueCapabilities {
-            modify: ModifySupport::Unsupported,
+            amend: AmendSupport::Unsupported,
             ..NO_ADAPTER
         },
         // Orders are named by client order ID (`clOrdId`, up to 32
@@ -232,26 +257,28 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
         // amended by it. `batch-amend-orders` with `cxlOnFail: false` amends
         // an order in place (keeping its `ordId` and `clOrdId`) and leaves it
         // resting when the amend is refused (OKX v5 API docs). Because
-        // `clOrdId` stays the same, modifies are not pipelined. Resting orders
+        // `clOrdId` stays the same, amends are not pipelined. Resting orders
         // need not be post-only. Each fill reports its fee (`fillFee` /
         // `fee`). No cancel-all for spot or swap: `mass-cancel` is options-only
         // and `cancel-all-after` is a dead man's switch, so cancels go as
         // `batch-cancel-orders` in chunks of 20.
         "OKX" => VenueCapabilities {
             client_order_ids: true,
-            modify: ModifySupport::Supported,
-            rejected_modify_keeps_parent: true,
-            modify_pipelining: ModifyPipelining::None,
+            amend: AmendSupport::Supported,
+            rejected_amend_keeps_parent: true,
+            amend_pipelining: AmendPipelining::None,
             requires_post_only: false,
             fills_report_fees: true,
             cancel_all: false,
+            repeats_pending_cancel: false,
+            reduce_only_skips_min_notional: false,
         },
         // Established from Binance Spot and USD-M Futures API documentation;
-        // `rejected_modify_keeps_parent: false` was measured on USD-M testnet,
-        // where a crossing `GTX` modify cancels the order (Spot's is from the
+        // `rejected_amend_keeps_parent: false` was measured on USD-M testnet,
+        // where a crossing `GTX` amend cancels the order (Spot's is from the
         // docs: `STOP_ON_FAILURE` cancels before placing). Orders carry a client
         // order ID (`newClientOrderId`) assigned before sending, and cancels and
-        // modifies name it (`origClientOrderId`). Spot modifies via
+        // amends name it (`origClientOrderId`). Spot amends via
         // `order.cancelReplace` (`STOP_ON_FAILURE`) and USD-M perps via
         // `order.modify`; on both, a post-only replacement that would cross
         // (`LIMIT_MAKER` / `GTX`) cancels the old order and rests nothing.
@@ -260,20 +287,31 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
         // and USD-M perps (`DELETE /fapi/v1/allOpenOrders`) cancel every open
         // order on one symbol and emit a cancel report for each.
         "BINANCE" => VenueCapabilities {
-            rejected_modify_keeps_parent: false,
+            rejected_amend_keeps_parent: false,
             cancel_all: true,
+            ..NO_ADAPTER
+        },
+        // Futures V3 uses newClientOrderId and origClientOrderId. The adapter
+        // sends only maker GTX orders and reads their fees from the private stream.
+        "ASTER" => VenueCapabilities {
+            amend_pipelining: AmendPipelining::Two,
+            repeats_pending_cancel: true,
+            amend: AmendSupport::PostOnlyOnly,
+            requires_post_only: true,
+            // Futures V3 MIN_NOTIONAL explicitly exempts reduce-only orders.
+            reduce_only_skips_min_notional: true,
             ..NO_ADAPTER
         },
         // Orders are named by `orderLinkId`, assigned before sending, and
         // cancels take it (bybit-exchange.github.io/docs/v5/order/cancel-order).
-        // The adapter sends no modify: `order.amend` mutates the order in
+        // The adapter sends no amend: `order.amend` mutates the order in
         // place without assigning a new client order ID and answers
         // asynchronously. Resting orders need not be post-only. UTA fills
         // report `execFee` and `feeCurrency`. `POST /v5/order/cancel-all`
         // scoped by `category` and `symbol` cancels everything resting on the
         // market, and the private `order` stream reports each removed order.
         "BYBIT" => VenueCapabilities {
-            modify: ModifySupport::Unsupported,
+            amend: AmendSupport::Unsupported,
             cancel_all: true,
             ..NO_ADAPTER
         },
@@ -281,14 +319,14 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
         // (docs.cdp.coinbase.com): `POST /api/v3/brokerage/orders/batch_cancel`
         // takes exchange `order_ids`, not `client_order_id`; `orders/edit`
         // mutates in place under the same `order_id` with total-including-filled
-        // size so the adapter sends no modify; `limit_limit_gtc` takes
+        // size so the adapter sends no amend; `limit_limit_gtc` takes
         // `post_only: false` and `sor_limit_ioc` crosses, so resting orders need
         // not be post-only; `user` WebSocket `orders[]` and REST order records
         // report `total_fees` in quote currency; and there is no scoped
         // cancel-all endpoint (`batch_cancel` names each order ID).
         "COINBASE" => VenueCapabilities {
             client_order_ids: false,
-            modify: ModifySupport::Unsupported,
+            amend: AmendSupport::Unsupported,
             ..NO_ADAPTER
         },
         // Uniswap v3 and v4 on Monad trade through the owner-only
@@ -328,9 +366,9 @@ mod tests {
             (
                 "KURU1",
                 false,
-                ModifySupport::Unsupported,
+                AmendSupport::Unsupported,
                 true,
-                ModifyPipelining::None,
+                AmendPipelining::None,
                 false,
                 true,
                 false,
@@ -338,9 +376,9 @@ mod tests {
             (
                 "KURU2",
                 false,
-                ModifySupport::PostOnlyOnly,
+                AmendSupport::PostOnlyOnly,
                 false,
-                ModifyPipelining::None,
+                AmendPipelining::None,
                 false,
                 true,
                 false,
@@ -348,9 +386,9 @@ mod tests {
             (
                 "CRYSTAL",
                 true,
-                ModifySupport::Supported,
+                AmendSupport::Supported,
                 true,
-                ModifyPipelining::None,
+                AmendPipelining::None,
                 true,
                 true,
                 false,
@@ -358,9 +396,9 @@ mod tests {
             (
                 "PERPL",
                 false,
-                ModifySupport::Supported,
+                AmendSupport::Supported,
                 true,
-                ModifyPipelining::None,
+                AmendPipelining::None,
                 true,
                 true,
                 false,
@@ -368,9 +406,9 @@ mod tests {
             (
                 "HELLOTRADE",
                 true,
-                ModifySupport::Unsupported,
+                AmendSupport::Unsupported,
                 true,
-                ModifyPipelining::None,
+                AmendPipelining::None,
                 false,
                 false,
                 true,
@@ -378,9 +416,9 @@ mod tests {
             (
                 "HYPERLIQUID",
                 true,
-                ModifySupport::Supported,
+                AmendSupport::Supported,
                 false,
-                ModifyPipelining::Unordered,
+                AmendPipelining::Unordered,
                 false,
                 true,
                 false,
@@ -388,9 +426,9 @@ mod tests {
             (
                 "LIGHTER",
                 true,
-                ModifySupport::Unsupported,
+                AmendSupport::Unsupported,
                 true,
-                ModifyPipelining::None,
+                AmendPipelining::None,
                 false,
                 true,
                 true,
@@ -398,9 +436,9 @@ mod tests {
             (
                 "KRAKEN",
                 true,
-                ModifySupport::Unsupported,
+                AmendSupport::Unsupported,
                 true,
-                ModifyPipelining::None,
+                AmendPipelining::None,
                 false,
                 true,
                 false,
@@ -408,9 +446,9 @@ mod tests {
             (
                 "OKX",
                 true,
-                ModifySupport::Supported,
+                AmendSupport::Supported,
                 true,
-                ModifyPipelining::None,
+                AmendPipelining::None,
                 false,
                 true,
                 false,
@@ -418,9 +456,9 @@ mod tests {
             (
                 "BYBIT",
                 true,
-                ModifySupport::Unsupported,
+                AmendSupport::Unsupported,
                 true,
-                ModifyPipelining::None,
+                AmendPipelining::None,
                 false,
                 true,
                 true,
@@ -428,9 +466,9 @@ mod tests {
             (
                 "COINBASE",
                 false,
-                ModifySupport::Unsupported,
+                AmendSupport::Unsupported,
                 true,
-                ModifyPipelining::None,
+                AmendPipelining::None,
                 false,
                 true,
                 false,
@@ -438,19 +476,29 @@ mod tests {
             (
                 "BINANCE",
                 true,
-                ModifySupport::Supported,
+                AmendSupport::Supported,
                 false,
-                ModifyPipelining::None,
+                AmendPipelining::None,
                 false,
                 true,
                 true,
             ),
             (
+                "ASTER",
+                true,
+                AmendSupport::PostOnlyOnly,
+                true,
+                AmendPipelining::Two,
+                true,
+                true,
+                false,
+            ),
+            (
                 "UNIV3",
                 true,
-                ModifySupport::Supported,
+                AmendSupport::Supported,
                 true,
-                ModifyPipelining::None,
+                AmendPipelining::None,
                 true,
                 true,
                 true,
@@ -458,9 +506,9 @@ mod tests {
             (
                 "UNIV4",
                 true,
-                ModifySupport::Supported,
+                AmendSupport::Supported,
                 true,
-                ModifyPipelining::None,
+                AmendPipelining::None,
                 true,
                 true,
                 true,
@@ -469,7 +517,7 @@ mod tests {
         for (
             venue,
             client_order_ids,
-            modify,
+            amend,
             keeps_parent,
             pipelining,
             post_only,
@@ -481,12 +529,14 @@ mod tests {
                 venue_capabilities(venue),
                 VenueCapabilities {
                     client_order_ids,
-                    modify,
-                    rejected_modify_keeps_parent: keeps_parent,
-                    modify_pipelining: pipelining,
+                    amend,
+                    rejected_amend_keeps_parent: keeps_parent,
+                    amend_pipelining: pipelining,
                     requires_post_only: post_only,
                     fills_report_fees: reports_fees,
                     cancel_all,
+                    repeats_pending_cancel: venue == "ASTER",
+                    reduce_only_skips_min_notional: venue == "ASTER",
                 },
                 "{venue}"
             );
@@ -506,24 +556,24 @@ mod tests {
     }
 
     #[test]
-    fn modify_and_pipelining_follow_the_venue() {
-        assert!(!venue_capabilities("KURU2").allows_modify(false));
-        assert!(venue_capabilities("KURU2").allows_modify(true));
-        assert!(!venue_capabilities("HELLOTRADE").allows_modify(true));
-        assert!(!venue_capabilities("LIGHTER").allows_modify(true));
+    fn amend_and_pipelining_follow_the_venue() {
+        assert!(!venue_capabilities("KURU2").allows_amend(false));
+        assert!(venue_capabilities("KURU2").allows_amend(true));
+        assert!(!venue_capabilities("HELLOTRADE").allows_amend(true));
+        assert!(!venue_capabilities("LIGHTER").allows_amend(true));
         assert!(venue_capabilities("LIGHTER").cancels_before_ack());
-        assert!(!venue_capabilities("KRAKEN").allows_modify(true));
+        assert!(!venue_capabilities("KRAKEN").allows_amend(true));
         assert!(venue_capabilities("KRAKEN").cancels_before_ack());
-        assert!(venue_capabilities("HYPERLIQUID").allows_modify(true));
-        assert!(venue_capabilities("HYPERLIQUID").pipelines_modifies());
-        // Pipelining needs modifies.
+        assert!(venue_capabilities("HYPERLIQUID").allows_amend(true));
+        assert!(venue_capabilities("HYPERLIQUID").pipelines_amends());
+        // Pipelining needs amends.
         assert!(
             !VenueCapabilities {
-                modify: ModifySupport::Unsupported,
+                amend: AmendSupport::Unsupported,
                 ..venue_capabilities("HYPERLIQUID")
             }
-            .pipelines_modifies()
+            .pipelines_amends()
         );
-        assert!(!venue_capabilities("CRYSTAL").pipelines_modifies());
+        assert!(!venue_capabilities("CRYSTAL").pipelines_amends());
     }
 }

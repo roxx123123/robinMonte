@@ -226,14 +226,31 @@ fn claim_named(name: &str, held: impl Fn(&str) -> String) -> Result<(), RuntimeB
     if held_here.contains(name) {
         return Ok(());
     }
-    let dir = env::var_os(WALLET_LOCK_DIR_ENV)
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_WALLET_LOCK_DIR));
+    let dir = lock_dir();
     let file = acquire(&dir, name, held)?;
     process_lock::hold_for_process(file)
         .map_err(|error| RuntimeBuildError::Venue(format!("wallet lock: {error:#}")))?;
     held_here.insert(name.to_owned());
+    Ok(())
+}
+
+fn lock_dir() -> PathBuf {
+    env::var_os(WALLET_LOCK_DIR_ENV)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_WALLET_LOCK_DIR))
+}
+
+pub(crate) fn claim_shared_aster_account(name: &str) -> Result<(), RuntimeBuildError> {
+    validate_lock_name(name)?;
+    let dir = lock_dir();
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true).mode(0o700);
+    builder.create(&dir).map_err(|e| RuntimeBuildError::Venue(format!("wallet lock: {e}")))?;
+    let file = process_lock::try_shared(&dir.join(format!("{name}.lock")))
+        .map_err(|e| RuntimeBuildError::Venue(format!("shared wallet lock: {e:?}")))?;
+    process_lock::hold_for_process(file)
+        .map_err(|error| RuntimeBuildError::Venue(format!("wallet lock: {error:#}")))?;
     Ok(())
 }
 

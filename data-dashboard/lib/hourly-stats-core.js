@@ -102,12 +102,13 @@ async function loadHourlyStats({
 }) {
   // A saved link may name a renamed venue by its old name.
   requestedInstrument = requestedInstrument ? canonicalInstrumentId(requestedInstrument) : "";
-  const yesterday = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - 1)).toISOString().slice(0, 10);
+  const localClockMs = now.getTime() + DAY_MS / 3;
+  const yesterday = new Date(localClockMs - DAY_MS).toISOString().slice(0, 10);
   let start = requestedStart || requestedDate || yesterday;
   let end = requestedEnd || requestedDate || start;
   const validDate = value => /^\d{4}-\d{2}-\d{2}$/.test(value) && Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0, 10) === value;
-  if (!validDate(start) || !validDate(end) || start > end || end > now.toISOString().slice(0, 10)) {
-    throw badRequest("Enter a valid UTC date range ending on or before today.");
+  if (!validDate(start) || !validDate(end) || start > end || end > new Date(localClockMs).toISOString().slice(0, 10)) {
+    throw badRequest("Enter a valid UTC+8 date range ending on or before today.");
   }
   if ((Date.parse(end) - Date.parse(start)) / DAY_MS + 1 > MAX_RANGE_DAYS) {
     throw badRequest(`Select at most ${MAX_RANGE_DAYS} days.`);

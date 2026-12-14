@@ -7,7 +7,7 @@ use crate::{
     QuoterConfig, SamplerConfig, SignalConfig, StrategyConfig, VenueConfig,
 };
 use monte_core::fees::{MAX_FEE_BPS, valid_fee_bps};
-use monte_core::venue_capabilities::{ModifySupport, venue_capabilities};
+use monte_core::venue_capabilities::{AmendSupport, venue_capabilities};
 use monte_core::{InstrumentId, SignalId, StrategyId};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -87,6 +87,7 @@ impl Default for ValidationRegistry {
             "PriceForNotional",
             "PriceForRestingQuantity",
             "Midpoint",
+            "GuardedReference",
             "Microprice",
             "LinearCombination",
             "Constant",
@@ -467,12 +468,12 @@ pub(crate) fn validate_actors(
 /// What the actor's venue lets a Quoter do, from the venue capability table,
 /// so live validation and strategy simulation refuse the same strategies.
 ///
-/// - A `modify` Quoter needs a venue with a native modify. Sent as a cancel
-///   and a separate submit, a modify of an order that has just filled still
+/// - A `amend` Quoter needs a venue with a native amend. Sent as a cancel
+///   and a separate submit, an amend of an order that has just filled still
 ///   rests the new order while the strategy sees the filled one as resting;
 ///   each requote then stacks another order. KURU2 sends a post-only Quoter's
-///   modify as one in-place `replaceBySlotPacked` op, so it takes a post-only
-///   `modify` Quoter only.
+///   amend as one in-place `replaceBySlotPacked` op, so it takes a post-only
+///   `amend` Quoter only.
 /// - Crystal and Perpl refuse resting orders that could take liquidity, so a
 ///   Quoter left at the default `post_only: false` would have every order
 ///   rejected.
@@ -487,17 +488,17 @@ fn validate_quoter_venue_rules(
         .split_once('.')
         .map_or(instrument.as_str(), |(venue, _)| venue);
     let capabilities = venue_capabilities(venue);
-    if quoter.price_change_mode == PriceChangeMode::Modify
-        && !capabilities.allows_modify(quoter.post_only)
+    if quoter.price_change_mode == PriceChangeMode::Amend
+        && !capabilities.allows_amend(quoter.post_only)
     {
-        let message = if capabilities.modify == ModifySupport::PostOnlyOnly {
+        let message = if capabilities.amend == AmendSupport::PostOnlyOnly {
             format!(
-                "{venue} sends a modify as one in-place replace only for a post-only Quoter; set \
+                "{venue} sends an amend as one in-place replace only for a post-only Quoter; set \
                  post_only: true, or use cancel_then_submit, cancel_and_submit, or submit_then_cancel"
             )
         } else {
             format!(
-                "{venue} has no native modify; use cancel_then_submit, cancel_and_submit, or submit_then_cancel"
+                "{venue} has no native amend; use cancel_then_submit, cancel_and_submit, or submit_then_cancel"
             )
         };
         errors.push(ValidationError::new(
@@ -1185,6 +1186,7 @@ pub(crate) fn validate_venue(venue: &VenueConfig, errors: &mut Vec<ValidationErr
         VenueConfig::Coinbase(config) => validate_coinbase_venue(config, errors),
         VenueConfig::Perpl(config) => validate_perpl_venue(config, errors),
         VenueConfig::Binance(config) => validate_binance_venue(config, errors),
+        VenueConfig::Aster(config) => validate_aster_venue(config, errors),
         VenueConfig::Bybit(config) => validate_bybit_venue(config, errors),
         VenueConfig::Univ3(config) => crate::clmm_validation::validate_univ3_venue(config, errors),
         VenueConfig::Univ4(config) => crate::clmm_validation::validate_univ4_venue(config, errors),
@@ -1458,6 +1460,25 @@ fn validate_okx_venue(venue: &OkxVenueConfig, errors: &mut Vec<ValidationError>)
         venue.max_order_quote_notional,
         errors,
     );
+}
+
+fn validate_aster_venue(venue: &crate::AsterVenueConfig, errors: &mut Vec<ValidationError>) {
+    validate_venue_instrument(venue.instrument.as_ref(), "ASTER.", "Aster", errors);
+    validate_positive_option(venue.tick_size, "venue.tick_size", errors);
+    validate_required_string_option(venue.symbol.as_deref(), "venue.symbol", errors);
+    if let Some(symbol) = venue.symbol.as_deref()
+        && (!symbol.ends_with("USDT") || !symbol.bytes().all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+            || venue.instrument.as_ref().is_some_and(|id| id.as_str() != format!("ASTER.{symbol}P")))
+    {
+        errors.push(ValidationError::new("venue.symbol", "must match the Aster USDT perpetual instrument"));
+    }
+    validate_env_names(&[
+        (venue.user_env.as_deref(), "venue.user_env"),
+        (venue.signer_env.as_deref(), "venue.signer_env"),
+        (venue.private_key_env.as_deref(), "venue.private_key_env"),
+    ], errors);
+    validate_nonzero_options(&[(venue.shutdown_grace_secs, "venue.shutdown_grace_secs")], errors);
+    validate_order_caps(venue.max_order_quantity, venue.max_order_quote_notional, errors);
 }
 
 fn validate_binance_venue(venue: &BinanceVenueConfig, errors: &mut Vec<ValidationError>) {
@@ -2039,7 +2060,7 @@ pub(crate) fn validate_strategy_venue_compatibility(
     }
     for (index, actor) in strategy.actors.iter().enumerate() {
         let actor_instrument = actor.instrument();
-        // Post-only and modify rules follow each actor's own venue already:
+        // Post-only and amend rules follow each actor's own venue already:
         // `validate_quoter_venue_rules` reads it from the instrument.
         if !venues
             .iter()
@@ -2333,10 +2354,10 @@ fn validate_quoter_levels(quoter: &QuoterConfig, owner: &str, errors: &mut Vec<V
                 "is required when num_levels is greater than 1",
             ));
         }
-        if quoter.price_change_mode == PriceChangeMode::Modify {
+        if quoter.price_change_mode == PriceChangeMode::Amend {
             errors.push(ValidationError::new(
                 format!("{owner}.price_change_mode"),
-                "modify is not supported when num_levels is greater than 1",
+                "amend is not supported when num_levels is greater than 1",
             ));
         }
     }

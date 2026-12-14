@@ -8,7 +8,7 @@ use crate::{
 };
 use monte_actors::{ActorOrderEvent, ActorOrderEventKind, OrderIntent, StrategyMode};
 use monte_config::{PnlMarkSignalConfig, StrategyConfig};
-use monte_core::{ActorId, BookEvent, InstrumentId, SignalId, Timestamp};
+use monte_core::{ActorId, BookEvent, InstrumentId, SignalId, TimeInForce, Timestamp};
 use monte_engine::max_book_depth_bps_from_settings;
 use monte_execution::{
     LiveOrder, OrderEvent, OrderManager, OrderManagerError, OrderRequest, actor_order_status,
@@ -21,10 +21,13 @@ use monte_signals::{
     BuildError as SignalGraphBuildError, OwnRestingOrders, SignalNotification, SignalRegistry,
     SignalSnapshot,
 };
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 pub struct StrategyEngine {
+    /// Optional live account admission before pending orders are created.
+    pub admit_order: Option<fn(OrderIntent, &OrderManager) -> Option<OrderIntent>>,
     pub market_data: MarketDataEngine,
     pub strategy: StrategyRuntime,
     pub order_manager: OrderManager,
@@ -47,6 +50,7 @@ pub struct StrategyEngine {
     /// waking Actors; see docs/architecture/feed-validity.md.
     pub(crate) feeds_seen_valid: bool,
     pub(crate) feed_invalid_since_seen_valid: bool,
+    pub(crate) guarded_reference: bool,
     pub(crate) submit_reject_policy: Option<SubmitRejectPolicy>,
     pub(crate) rate_limit_backoff: RateLimitBackoff,
     pub(crate) cancel_recovery: crate::cancel_recovery::CancelRecovery,
@@ -68,6 +72,7 @@ pub struct StrategyEngine {
     /// Set when our orders may have changed since they were last handed to
     /// the graph, so a packet that follows none skips the handoff.
     pub(crate) own_resting_orders_dirty: bool,
+    pub(crate) quote_breakdowns_enabled: bool,
     #[cfg(feature = "profiling")]
     pub(crate) profile: StrategyEngineProfile,
 }
@@ -223,12 +228,15 @@ impl StrategyEngine {
             crossed_feeds: BTreeSet::new(),
             feeds_seen_valid: false,
             feed_invalid_since_seen_valid: false,
+            guarded_reference: config.signals.iter().any(|s| s.signal_type.as_deref() == Some("GuardedReference")),
             cancel_recovery: Default::default(),
             rate_limit_backoff: RateLimitBackoff::default(),
             last_deadline_ns: None,
             fair_values_scratch: BTreeMap::new(),
             own_resting_order_instruments,
+            admit_order: None,
             own_resting_orders_dirty: true,
+            quote_breakdowns_enabled: false,
             submit_reject_policy: options.submit_reject_policy.clone().map(|config| {
                 SubmitRejectPolicy::new(
                     config,
@@ -1068,7 +1076,7 @@ impl StrategyEngine {
             // `ReducePosition` mode must cancel open orders here rather than
             // leaving resting orders live until reseed or an order event.
             if !feeds_valid
-                && (self.strategy.state.mode.allows_only_cancels()
+                && (self.guarded_reference || self.strategy.state.mode.allows_only_cancels()
                     || self.strategy.state.mode == StrategyMode::ReducePosition)
             {
                 let mode_cancels = self.cancel_all_open_orders_if_any(
@@ -1586,6 +1594,11 @@ impl StrategyEngine {
         let order_intents =
             self.rate_limit_backoff
                 .filter_intents(order_intents, timestamp, &self.order_manager);
+        let order_intents = match self.admit_order {
+            Some(admit) => order_intents.into_iter()
+                .filter_map(|intent| admit(intent, &self.order_manager)).collect(),
+            None => order_intents,
+        };
         let order_requests = self.order_manager.apply_intents(order_intents, timestamp)?;
         if !order_requests.is_empty() {
             self.mark_resting_orders_dirty();
@@ -1602,7 +1615,7 @@ impl StrategyEngine {
             return order_intents;
         };
         // Mirror `RateLimitBackoff::filter_intents`: when a side is blocked or
-        // an identical order is in its 5 s hold, a `ModifyLimit` must cancel
+        // an identical order is in its 5 s hold, a `AmendLimit` must cancel
         // its stale resting order rather than silently leaving it exposed on
         // the book.
         order_intents
@@ -1612,7 +1625,7 @@ impl StrategyEngine {
                     Some(intent)
                 } else {
                     match intent {
-                        OrderIntent::ModifyLimit {
+                        OrderIntent::AmendLimit {
                             actor_id,
                             instrument,
                             side,
@@ -1636,6 +1649,9 @@ impl StrategyEngine {
         books: &BTreeMap<InstrumentId, BookEvent>,
         trigger_type: ActionTriggerType,
     ) -> Vec<ActionRecord> {
+        if self.quote_breakdowns_enabled {
+            self.record_quote_breakdowns(requests, fair_values, books);
+        }
         #[cfg(feature = "profiling")]
         let start = profile_start(self.profile.enabled());
         let records = requests
@@ -1655,6 +1671,49 @@ impl StrategyEngine {
         #[cfg(feature = "profiling")]
         record_profile_counter(&mut self.profile.action_records, start);
         records
+    }
+
+    pub fn enable_quote_breakdowns(&mut self) {
+        self.quote_breakdowns_enabled = true;
+    }
+
+    /// Attach the decision-time breakdown to the order ID the manager actually
+    /// created, including the child of a replace. Reverted orders lose it with
+    /// the rest of their local order state.
+    fn record_quote_breakdowns(
+        &mut self,
+        requests: &[OrderRequest],
+        fair_values: &BTreeMap<SignalId, SignalSnapshot>,
+        books: &BTreeMap<InstrumentId, BookEvent>,
+    ) {
+        for request in requests {
+            let submit = match request {
+                OrderRequest::Submit(submit) => submit,
+                OrderRequest::Replace(replace) => &replace.submit,
+                OrderRequest::Cancel(_) => continue,
+            };
+            if submit.time_in_force != TimeInForce::Gtc {
+                continue;
+            }
+            let Some(slot) = self.strategy.actor_slot(&submit.actor_id, &submit.instrument) else {
+                continue;
+            };
+            let (Some(book), Some(fair_value)) =
+                (books.get(&submit.instrument), fair_values.get(&slot.valuation))
+            else {
+                continue;
+            };
+            let ctx = self.strategy.actor_context(
+                slot,
+                Cow::Borrowed(book),
+                fair_value.clone(),
+                |id| fair_values.get(id).cloned(),
+            );
+            if let Some(breakdown) = slot.actor.quote_breakdown(&ctx, submit.side, submit.price) {
+                self.order_manager
+                    .record_quote_breakdown(&submit.internal_order_id, breakdown);
+            }
+        }
     }
 
     fn fill_record_for(

@@ -21,12 +21,13 @@ pub(crate) struct StrategyLog {
 pub(crate) enum StrategyLogKind {
     Ack,
     CancelAck,
-    /// The new order of a modify rested in place of the order it replaces.
-    ModifyAck,
+    Expired,
+    /// The new order of an amend rested in place of the order it replaces.
+    AmendAck,
     Fill,
     Reject,
     CancelReject,
-    ModifyReject,
+    AmendReject,
     Error,
     /// The runtime repaired something that should not have happened, such as
     /// a feed removing stale orders a trade crossed, and carried on.
@@ -45,10 +46,13 @@ pub(crate) struct StrategyLogEntry {
     pub(crate) side: Option<&'static str>,
     pub(crate) price: Option<f64>,
     pub(crate) quantity: Option<f64>,
+    /// A fill was the last execution for that order, as reported by the venue.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) left_book: bool,
     pub(crate) message: Option<String>,
     pub(crate) transaction_hash: Option<String>,
     /// A reject's reason as `RejectReason::code`, for readers that filter on
-    /// it: the viewer leaves a cancel or modify refused because the order had
+    /// it: the viewer leaves a cancel or amend refused because the order had
     /// filled out of its error count. Absent from every other entry.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) reject_reason: Option<&'static str>,
@@ -131,6 +135,7 @@ impl StrategyLog {
             side: None,
             price: None,
             quantity: None,
+            left_book: false,
             message: Some(message.into()),
             transaction_hash: None,
             reject_reason: None,
@@ -141,7 +146,7 @@ impl StrategyLog {
 /// Venue outcomes, described with the order they belong to. Run after the
 /// event is applied so a submit reject still finds its order. Orders are
 /// logged when the venue answers rather than when the strategy acts, so a line
-/// can carry the transaction that carried it. A modify is one line, the new
+/// can carry the transaction that carried it. An amend is one line, the new
 /// order's ack or reject naming the order it replaces; the parent's cancel ack
 /// that comes with it is not logged.
 pub(crate) fn order_event_entry(
@@ -155,7 +160,7 @@ pub(crate) fn order_event_entry(
             transaction_hash, ..
         } => match parent {
             Some(parent) => (
-                StrategyLogKind::ModifyAck,
+                StrategyLogKind::AmendAck,
                 Some(format!("replaces {parent}")),
                 transaction_hash,
                 None,
@@ -165,21 +170,24 @@ pub(crate) fn order_event_entry(
         OrderEvent::CancelAccepted {
             transaction_hash, ..
         } => {
-            // The cancel half of a modify, whose outcome is the modify's line.
-            // The order manager clears `replaced_by` when a modify fails, so a
+            // The cancel half of an amend, whose outcome is the amend's line.
+            // The order manager clears `replaced_by` when an amend fails, so a
             // standalone cancel of the order it left resting still logs.
             if order.is_some_and(|order| order.replaced_by.is_some()) {
                 return None;
             }
             (StrategyLogKind::CancelAck, None, transaction_hash, None)
         }
+        OrderEvent::Expired {
+            transaction_hash, ..
+        } => (StrategyLogKind::Expired, None, transaction_hash, None),
         OrderEvent::Rejected {
             reason,
             transaction_hash,
             ..
         } => (
             if parent.is_some() {
-                StrategyLogKind::ModifyReject
+                StrategyLogKind::AmendReject
             } else {
                 StrategyLogKind::Reject
             },
@@ -203,6 +211,7 @@ pub(crate) fn order_event_entry(
             side,
             price,
             quantity,
+            left_book,
             transaction_hash,
             ..
         } => {
@@ -214,19 +223,20 @@ pub(crate) fn order_event_entry(
                 side: Some(side.as_str()),
                 price: Some(*price),
                 quantity: Some(*quantity),
+                left_book: *left_book,
                 message: None,
                 transaction_hash: transaction_hash.clone(),
                 reject_reason: None,
             });
         }
-        OrderEvent::Expired { .. } => return None,
     };
-    // A rejected cancel leaves what was still resting. An accepted cancel has
-    // already zeroed that, so it took off whatever had not filled. Anything
-    // else is the order as submitted.
+    // A rejected cancel leaves the remaining quantity. A cancel or expiration
+    // takes off the unfilled quantity. Other entries describe the submitted order.
     let quantity = order.map(|order| match kind {
         StrategyLogKind::CancelReject => order.remaining_quantity,
-        StrategyLogKind::CancelAck => order.quantity - order.filled_quantity,
+        StrategyLogKind::CancelAck | StrategyLogKind::Expired => {
+            order.quantity - order.filled_quantity
+        }
         _ => order.quantity,
     });
     Some(StrategyLogEntry {
@@ -237,6 +247,7 @@ pub(crate) fn order_event_entry(
         side: order.map(|order| order.side.as_str()),
         price: order.map(|order| order.price),
         quantity,
+        left_book: false,
         message,
         transaction_hash: transaction_hash.clone(),
         reject_reason,
@@ -258,11 +269,12 @@ mod tests {
         for (kind, wire) in [
             (StrategyLogKind::Ack, "ack"),
             (StrategyLogKind::CancelAck, "cancel_ack"),
-            (StrategyLogKind::ModifyAck, "modify_ack"),
+            (StrategyLogKind::Expired, "expired"),
+            (StrategyLogKind::AmendAck, "amend_ack"),
             (StrategyLogKind::Fill, "fill"),
             (StrategyLogKind::Reject, "reject"),
             (StrategyLogKind::CancelReject, "cancel_reject"),
-            (StrategyLogKind::ModifyReject, "modify_reject"),
+            (StrategyLogKind::AmendReject, "amend_reject"),
             (StrategyLogKind::Error, "error"),
             (StrategyLogKind::Warn, "warn"),
             (StrategyLogKind::Info, "info"),
@@ -312,6 +324,7 @@ mod tests {
                 side: Some("buy"),
                 price: Some(0.0341),
                 quantity: Some(120.0),
+                left_book: false,
                 message: Some("transaction reverted: PostOnlyError()".to_owned()),
                 transaction_hash: Some("0xabc".to_owned()),
                 reject_reason: Some("reverted"),
@@ -336,6 +349,7 @@ mod tests {
                 side: Some("sell"),
                 price: Some(0.0345),
                 quantity: Some(12.5),
+                left_book: false,
                 message: Some("order already filled".to_owned()),
                 transaction_hash: None,
                 reject_reason: Some("order_already_filled"),
@@ -373,10 +387,10 @@ mod tests {
         manager
     }
 
-    fn modify_bid(manager: &mut OrderManager) {
+    fn amend_bid(manager: &mut OrderManager) {
         manager
             .apply_intents(
-                [OrderIntent::ModifyLimit {
+                [OrderIntent::AmendLimit {
                     actor_id: ActorId::from("Quoter:q1"),
                     instrument: InstrumentId::from("KURU1.MONUSDC"),
                     side: Side::Buy,
@@ -454,6 +468,7 @@ mod tests {
                 side: Some("buy"),
                 price: Some(0.0341),
                 quantity: Some(120.0),
+                left_book: false,
                 message: None,
                 transaction_hash: Some("0xsubmit".to_owned()),
                 reject_reason: None,
@@ -491,6 +506,42 @@ mod tests {
         assert_eq!(entry.transaction_hash.as_deref(), Some("0xcancel"));
     }
 
+    #[test]
+    fn expiration_and_terminal_fill_publish_order_status() {
+        let mut manager = manager_with_resting_bid();
+        let fill = |left_book| OrderEvent::Filled {
+            timestamp: 250,
+            internal_order_id: InternalOrderId::from(BID),
+            fill_id: "kuru2:8".to_owned(),
+            liquidity: FillLiquidity::Passive,
+            side: Side::Buy,
+            price: 0.0341,
+            quantity: 20.0,
+            fee_quote: 0.0,
+            transaction_hash: None,
+            left_book,
+        };
+        let entry = apply(&mut manager, fill(false)).unwrap();
+        assert!(!entry.left_book);
+
+        let expired = apply(
+            &mut manager,
+            OrderEvent::Expired {
+                timestamp: 300,
+                internal_order_id: InternalOrderId::from(BID),
+                transaction_hash: Some("0xexpire".to_owned()),
+            },
+        )
+        .unwrap();
+        assert_eq!(expired.kind, StrategyLogKind::Expired);
+        assert_eq!(expired.internal_order_id.as_deref(), Some(BID));
+        assert_eq!(expired.quantity, Some(100.0));
+        assert_eq!(expired.transaction_hash.as_deref(), Some("0xexpire"));
+
+        let entry = apply(&mut manager_with_resting_bid(), fill(true)).unwrap();
+        assert_eq!(serde_json::to_value(entry).unwrap()["left_book"], true);
+    }
+
     fn rejected(id: &str, reason: &str, tx: &str) -> OrderEvent {
         OrderEvent::Rejected {
             timestamp: 400,
@@ -502,78 +553,79 @@ mod tests {
 
     const POST_ONLY_REASON: &str = "transaction reverted: PostOnlyError()";
 
-    /// The venue answers a modify with the parent's cancel ack and the new
+    /// The venue answers an amend with the parent's cancel ack and the new
     /// order's ack, in one transaction and so in one poll; the log shows it
-    /// once, as the modify.
+    /// once, as the amend.
     #[test]
-    fn modify_is_logged_once_as_the_new_orders_ack() {
+    fn amend_is_logged_once_as_the_new_orders_ack() {
         let mut manager = manager_with_resting_bid();
-        modify_bid(&mut manager);
+        amend_bid(&mut manager);
 
         assert_eq!(
             apply_batch(
                 &mut manager,
                 [
-                    cancel_accepted(BID, "0xmodify"),
-                    accepted(NEW_BID, 400, "0xmodify"),
+                    cancel_accepted(BID, "0xamend"),
+                    accepted(NEW_BID, 400, "0xamend"),
                 ],
             ),
             [StrategyLogEntry {
                 timestamp_ns: 400,
-                kind: StrategyLogKind::ModifyAck,
+                kind: StrategyLogKind::AmendAck,
                 internal_order_id: Some(NEW_BID.to_owned()),
                 instrument: Some("KURU1.MONUSDC".to_owned()),
                 side: Some("buy"),
                 price: Some(0.0342),
                 quantity: Some(100.0),
+                left_book: false,
                 message: Some(format!("replaces {BID}")),
-                transaction_hash: Some("0xmodify".to_owned()),
+                transaction_hash: Some("0xamend".to_owned()),
                 reject_reason: None,
             }]
         );
     }
 
-    /// A modify whose new order the venue would not place still cancelled the
-    /// parent, so the reject is the modify's one line.
+    /// An amend whose new order the venue would not place still cancelled the
+    /// parent, so the reject is the amend's one line.
     #[test]
-    fn modify_rejected_after_its_cancel_landed_is_logged_once() {
+    fn amend_rejected_after_its_cancel_landed_is_logged_once() {
         let mut manager = manager_with_resting_bid();
-        modify_bid(&mut manager);
+        amend_bid(&mut manager);
 
         let entries = apply_batch(
             &mut manager,
             [
-                cancel_accepted(BID, "0xmodify"),
-                rejected(NEW_BID, POST_ONLY_REASON, "0xmodify"),
+                cancel_accepted(BID, "0xamend"),
+                rejected(NEW_BID, POST_ONLY_REASON, "0xamend"),
             ],
         );
 
-        assert_eq!(kinds(&entries), [StrategyLogKind::ModifyReject]);
+        assert_eq!(kinds(&entries), [StrategyLogKind::AmendReject]);
         assert_eq!(entries[0].price, Some(0.0342));
         assert_eq!(entries[0].reject_reason, Some("reverted"));
     }
 
-    /// A rolled-back modify leaves the parent resting, so a later plain cancel
+    /// A rolled-back amend leaves the parent resting, so a later plain cancel
     /// of it is logged like any other.
     #[test]
-    fn rejected_modify_is_named_and_does_not_hide_a_later_cancel() {
+    fn rejected_amend_is_named_and_does_not_hide_a_later_cancel() {
         let mut manager = manager_with_resting_bid();
-        modify_bid(&mut manager);
+        amend_bid(&mut manager);
         let rollback = OrderEvent::CancelRejected {
             timestamp: 400,
             internal_order_id: InternalOrderId::from(BID),
             reason: RejectReason::BatchRolledBack,
-            transaction_hash: Some("0xmodify".to_owned()),
+            transaction_hash: Some("0xamend".to_owned()),
         };
 
         let entries = apply_batch(
             &mut manager,
-            [rollback, rejected(NEW_BID, POST_ONLY_REASON, "0xmodify")],
+            [rollback, rejected(NEW_BID, POST_ONLY_REASON, "0xamend")],
         );
 
         assert_eq!(
             kinds(&entries),
-            [StrategyLogKind::CancelReject, StrategyLogKind::ModifyReject]
+            [StrategyLogKind::CancelReject, StrategyLogKind::AmendReject]
         );
         assert_eq!(entries[0].reject_reason, Some("batch_rolled_back"));
         assert_eq!(entries[1].price, Some(0.0342));

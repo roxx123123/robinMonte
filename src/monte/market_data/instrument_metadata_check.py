@@ -11,7 +11,8 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
+from monte.project_time import PROJECT_TIMEZONE
 from decimal import Decimal
 import json
 from pathlib import Path
@@ -100,7 +101,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         require(0 < args.timeout <= 120, '--timeout must be in (0, 120]')
-        today = datetime.now(timezone.utc).date()
+        today = datetime.now(PROJECT_TIMEZONE).date()
         expected = catalog_multipliers(args.metadata)
         if args.exchanges is not None:
             venues = {venue.upper() for venue in args.exchanges}

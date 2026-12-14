@@ -37,7 +37,7 @@ pub(super) type Key = (usize, InternalOrderId);
 enum Request {
     Submit(SubmitOrderRequest),
     Cancel(InternalOrderId),
-    /// A native modify: the parent's cancel and the child's submit, which
+    /// A native amend: the parent's cancel and the child's submit, which
     /// happen together or not at all.
     Replace(ReplaceOrderRequest),
 }

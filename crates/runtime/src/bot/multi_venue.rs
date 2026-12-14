@@ -516,6 +516,7 @@ pub(super) fn live_runtime(
             | VenueConfig::Lighter(_)
             | VenueConfig::Okx(_)
             | VenueConfig::Binance(_)
+            | VenueConfig::Aster(_)
             | VenueConfig::Bybit(_)
             | VenueConfig::Coinbase(_)
             | VenueConfig::Univ3(_)

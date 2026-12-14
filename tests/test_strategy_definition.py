@@ -153,11 +153,11 @@ class StrategyDefinitionTests(unittest.TestCase):
         self.assertNotEqual(default_quoter.id, depth_quoter.id)
         with self.assertRaisesRegex(ValueError, "level_spacing is required"):
             Quoter(num_levels=3, **params)
-        with self.assertRaisesRegex(ValueError, "modify is not supported"):
+        with self.assertRaisesRegex(ValueError, "amend is not supported"):
             Quoter(
                 num_levels=3,
                 level_spacing=0.00002,
-                price_change_mode="modify",
+                price_change_mode="amend",
                 **params,
             )
         with self.assertRaisesRegex(ValueError, "positive integer"):
@@ -368,7 +368,7 @@ class StrategyDefinitionTests(unittest.TestCase):
             prop_skew_entry=0.5,
             prop_skew_exit=0.25,
             prop_maintain=0.3,
-            price_change_mode="modify",
+            price_change_mode="amend",
         )
 
         self.assertEqual(first.id, second.id)

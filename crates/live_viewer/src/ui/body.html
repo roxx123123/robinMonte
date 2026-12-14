@@ -3,13 +3,33 @@
   <h1><svg class="brand-logo" role="img" aria-label="monte" width="93" height="22" viewBox="0 0 1024 242" fill="none" xmlns="http://www.w3.org/2000/svg"><path fill-rule="evenodd" clip-rule="evenodd" fill="currentColor" d="M727.5 0.5L725 4.5L724.5 61.5L720.5 65L694.5 65.2L690.5 67.5L690 97.5L692.5 100.5L694.5 101L720.5 101.2L724.8 105.5L725 205.5L726.2 208.5L729.5 210.2L754.5 210.2L758.5 211.5L760.5 216.5L760.5 237.5L761.5 240.5L763.5 242L793.5 241.8L796 238.5L796 211.5L794.8 208.5L791.5 206.8L764.5 206.5L762.5 205.5L760.8 202.5L760.5 106.5L763.5 101.8L767.5 100.8L827.5 100.8L829.5 99.8L831.2 95.5L830.8 68.5L829.5 66.5L825.5 65.2L763.5 64.5L761 61.5L760.5 58.5L759.8 2.5L756.5 0ZM34.5 65.5L28.5 68.5L21.5 75.2L3.2 93.5L0.2 99.5L0 235.5L1.2 239.5L3.5 241.5L31.5 241.8L34.2 239.5L35.5 236.5L35.5 107.5L38.5 102.2L42.5 100.8L103.5 100.8L106.5 101.5L109.8 105.5L110.2 235.5L112.5 240.5L116.5 242L141.5 241.8L145.5 238.5L146 106.5L147 103.5L151.5 100.8L217.5 101.5L220.8 105.5L221.2 107.5L221.2 236.5L222.5 239.5L226.5 242L256.2 241.5L255.8 101.5L254.5 99.2L251.5 97.5L232.5 97.2L227.5 95.5L225.2 90.5L224.8 70.5L221.5 66.5L216.5 65.2L180.5 65.2L177.5 66.2L150.5 91.8L147.5 93.8L144.5 94L140.5 92.5L116.5 68.5L112.5 66L107.5 65ZM330.5 65.5L326.5 66.5L322.5 69.2L295.2 96.5L291.2 103.5L291.2 207.5L295.5 210.2L316.5 210.2L320.5 211.5L322.8 215.5L323.2 239.5L326.5 242L429.5 242L432.5 240.8L463.8 210.5L467.5 203.5L467.8 101.5L466.8 99.5L462.5 97.2L438.5 96.5L435.8 91.5L435.8 69.5L432.5 65.5ZM532.5 65.2L528.5 68.5L528.2 92.5L527 95.5L523.5 97.2L500.5 97.2L498.2 98.5L496.5 102.5L496.5 236.5L498.5 241.5L528.5 242L530.5 241.2L532 238.5L532.2 105.5L533.5 102.5L536.5 101L633.5 101L636.5 102.5L637.8 105.5L638.2 239.5L641.5 242L669.5 242L672.5 240.5L673.2 104.5L669.8 97.5L641.5 69.2L634.5 65.5ZM886.5 65.5L879.5 68.5L849.5 98.5L847.5 102.5L847.2 206.5L849.5 209.5L851.5 210L873.5 210L877.2 211.5L878.8 214.5L879 238.5L882.5 241.8L988.5 241.8L990.5 240.5L991.8 237.5L991.8 210.5L988.5 206.8L887.5 206.5L884.5 205.5L882.8 202.5L883 182.5L884.5 179.8L886.5 178.8L1019.5 178.8L1021.5 178L1024 174.5L1023.8 100.5L1021.5 97.5L1019.5 97L994.5 96.5L991.8 92.5L991.8 69.5L988.5 65.5ZM330 101.5L425.5 100.8L430.5 102.5L432.2 106.5L432.2 200.5L431.5 203.5L429.5 205.5L426.5 206.8L332.5 206.8L328.5 205.5L326.2 200.5L326.2 107.5L327.5 103.5ZM885.2 101.5L984.5 101L987.2 102.5L988.5 106.5L988.2 139.5L986.5 141.8L983.5 143L885.5 142.5L883 139.5L882.5 127.5L882.5 105.5Z"/></svg><span>LiveViewer</span> <span class="read-only-tag" hidden>READ-ONLY</span></h1>
   <div class="status">
     <span class="status-dot" id="status-dot"></span>
+    <span title="页面时间统一使用 UTC+8">UTC+8</span>
     <span id="status-text">starting</span>
+    <span id="header-action-status" role="status"></span>
+    <button type="button" class="view-toggle-btn" id="save-layout" hidden>Save layout</button>
+    <button type="button" class="view-toggle-btn" id="trade-mode" hidden>Enter trading mode</button>
     <button class="theme-toggle" id="theme-toggle" title="Switch to light mode" aria-label="Switch to light mode"><svg class="theme-sun" aria-hidden="true" width="18" height="18" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="currentColor"><path d="M120,40V16a8,8,0,0,1,16,0V40a8,8,0,0,1-16,0Zm72,88a64,64,0,1,1-64-64A64.07,64.07,0,0,1,192,128Zm-16,0a48,48,0,1,0-48,48A48.05,48.05,0,0,0,176,128ZM58.34,69.66A8,8,0,0,0,69.66,58.34l-16-16A8,8,0,0,0,42.34,53.66Zm0,116.68-16,16a8,8,0,0,0,11.32,11.32l16-16a8,8,0,0,0-11.32-11.32ZM192,72a8,8,0,0,0,5.66-2.34l16-16a8,8,0,0,0-11.32-11.32l-16,16A8,8,0,0,0,192,72Zm5.66,114.34a8,8,0,0,0-11.32,11.32l16,16a8,8,0,0,0,11.32-11.32ZM48,128a8,8,0,0,0-8-8H16a8,8,0,0,0,0,16H40A8,8,0,0,0,48,128Zm80,80a8,8,0,0,0-8,8v24a8,8,0,0,0,16,0V216A8,8,0,0,0,128,208Zm112-88H216a8,8,0,0,0,0,16h24a8,8,0,0,0,0-16Z"/></svg><svg class="theme-moon" aria-hidden="true" width="18" height="18" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="currentColor"><path d="M233.54,142.23a8,8,0,0,0-8-2,88.08,88.08,0,0,1-109.8-109.8,8,8,0,0,0-10-10,104.84,104.84,0,0,0-52.91,37A104,104,0,0,0,136,224a103.09,103.09,0,0,0,62.52-20.88,104.84,104.84,0,0,0,37-52.91A8,8,0,0,0,233.54,142.23ZM188.9,190.34A88,88,0,0,1,65.66,67.11a89,89,0,0,1,31.4-26A106,106,0,0,0,96,56,104.11,104.11,0,0,0,200,160a106,106,0,0,0,14.92-1.06A89,89,0,0,1,188.9,190.34Z"/></svg></button>
   </div>
 </header>
+<dialog id="trade-password-dialog" aria-labelledby="trade-password-label">
+  <form id="trade-password-form">
+    <label for="trade-password" id="trade-password-label">Confirm your LiveViewer password</label>
+    <input id="trade-password" type="password" autocomplete="current-password" required>
+    <button type="submit">Unlock</button>
+    <button type="button" id="trade-password-cancel">Cancel</button>
+    <p id="trade-password-error" role="alert" hidden></p>
+  </form>
+</dialog>
+<div id="strategy-control-announcement" role="status" aria-atomic="true"></div>
 <main>
+  <section class="account-assets" aria-labelledby="account-assets-heading">
+    <h2 id="account-assets-heading">Account assets</h2>
+    <div id="account-balances">Waiting for account data…</div>
+  </section>
   <details class="strategies-panel" id="strategies-panel" open>
     <summary title="Collapse strategies"><svg class="strategies-chevron" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 5 7 7-7 7"/></svg>Strategies <span class="strategy-count" id="strategy-count"></span></summary>
+    <div id="all-strategy-controls" role="group" aria-label="All strategies"></div>
+    <span id="all-strategy-result" role="status"></span>
     <div id="strategy-filters" class="strategy-filters"></div>
     <div class="strategy-grid-scroll" id="strategy-grid-scroll">
       <table class="strategy-grid" aria-label="Strategy status">
@@ -21,30 +41,33 @@
             <th scope="col" class="col-controls">Controls</th>
             <th scope="col" class="col-log">Log</th>
             <th scope="col" class="col-instruments"><button type="button" class="sort-button" data-strategy-sort="instruments">Instruments</button></th>
-            <th scope="col" class="num"><button type="button" class="sort-button" data-strategy-sort="pnl">PnL</button></th>
-            <th scope="col" class="num"><button type="button" class="sort-button" data-strategy-sort="positions">Positions</button></th>
-            <th scope="col" class="num"><button type="button" class="sort-button" data-strategy-sort="fair_value">Fair Value</button></th>
+            <th scope="col" class="num"><button type="button" class="sort-button" data-strategy-sort="pnl">PnL USDT</button></th>
+            <th scope="col" class="num"><button type="button" class="sort-button" data-strategy-sort="positions">Positions USDT</button></th>
+            <th scope="col" class="num"><button type="button" class="sort-button" data-strategy-sort="fair_value">Fair Value USDT</button></th>
             <th scope="col" class="num" title="10s half-life EMA of (fair value − midpoint) / midpoint × 10,000. Positive = above midpoint.">Δ Mid bps</th>
+            <th scope="col" class="num" title="Innermost sell order vs the instrument's midpoint at submission. Positive = above midpoint.">Ask vs Mid bps</th>
+            <th scope="col" class="num" title="Innermost buy order vs the instrument's midpoint at submission. Negative = below midpoint.">Bid vs Mid bps</th>
             <th scope="col" class="num"><button type="button" class="sort-button" data-strategy-sort="open_orders">Orders</button></th>
             <th scope="col" class="num"><button type="button" class="sort-button" data-strategy-sort="submits" title="Submits / Cancels; sort by submits">Sub/Cxl</button></th>
             <th scope="col" class="num"><button type="button" class="sort-button" data-strategy-sort="fills">Fills</button></th>
             <th scope="col" class="num"><button type="button" class="sort-button" data-strategy-sort="rejects" title="Orders the venue rejected; refused cancels are not counted">Rej</button></th>
             <th scope="col" class="num"><button type="button" class="sort-button" data-strategy-sort="cancel_rejects" title="Cancels the venue refused, mostly orders that filled first">CxlRej</button></th>
-            <th scope="col" class="num"><button type="button" class="sort-button" data-strategy-sort="volume" title="Quote amount filled">Volume $</button></th>
-            <th scope="col" class="num col-errors"><button type="button" class="sort-button" data-strategy-sort="errors" title="Errors received by this page since the log was last opened, not counting cancels and modifies refused because the order had already filled">Errors</button></th>
-            <th scope="col" class="num"><button type="button" class="sort-button" data-strategy-sort="gas" title="MON this run's transactions have paid for gas">Gas MON</button></th>
-            <th scope="col" class="num"><button type="button" class="sort-button" data-strategy-sort="markout_0s" title="Fills marked to the PnL mark in effect when each was applied, in quote, net of fees: how far on the wrong side of the mark they already were">MO fill</button></th>
-            <th scope="col" class="num"><button type="button" class="sort-button" data-strategy-sort="markout_1s" title="Fills at least 1s old, marked to the PnL mark 1s after each, in quote, net of fees">MO 1s</button></th>
-            <th scope="col" class="num"><button type="button" class="sort-button" data-strategy-sort="markout_2s" title="Fills at least 2s old, marked to the PnL mark 2s after each, in quote, net of fees">MO 2s</button></th>
-            <th scope="col" class="num"><button type="button" class="sort-button" data-strategy-sort="markout_4s" title="Fills at least 4s old, marked to the PnL mark 4s after each, in quote, net of fees">MO 4s</button></th>
-            <th scope="col" class="num"><button type="button" class="sort-button" data-strategy-sort="markout_8s" title="Fills at least 8s old, marked to the PnL mark 8s after each, in quote, net of fees">MO 8s</button></th>
-            <th scope="col" class="num"><button type="button" class="sort-button" data-strategy-sort="markout_16s" title="Fills at least 16s old, marked to the PnL mark 16s after each, in quote, net of fees">MO 16s</button></th>
+            <th scope="col" class="num"><button type="button" class="sort-button" data-strategy-sort="volume" title="Filled notional in USDT">Volume USDT</button></th>
+            <th scope="col" class="num col-errors"><button type="button" class="sort-button" data-strategy-sort="errors" title="Errors received by this page since the log was last opened, not counting cancels and amends refused because the order had already filled">Errors</button></th>
+            <th scope="col" class="num"><button type="button" class="sort-button" data-strategy-sort="gas" title="Gas spent this run, valued in USDT">Gas USDT</button></th>
+            <th scope="col" class="num"><button type="button" class="sort-button" data-strategy-sort="markout_0s" title="Fills marked to the PnL mark in effect when each was applied, in USDT, net of fees: how far on the wrong side of the mark they already were">MO fill USDT</button></th>
+            <th scope="col" class="num"><button type="button" class="sort-button" data-strategy-sort="markout_1s" title="Fills at least 1s old, marked to the PnL mark 1s after each, in USDT, net of fees">MO 1s USDT</button></th>
+            <th scope="col" class="num"><button type="button" class="sort-button" data-strategy-sort="markout_2s" title="Fills at least 2s old, marked to the PnL mark 2s after each, in USDT, net of fees">MO 2s USDT</button></th>
+            <th scope="col" class="num"><button type="button" class="sort-button" data-strategy-sort="markout_4s" title="Fills at least 4s old, marked to the PnL mark 4s after each, in USDT, net of fees">MO 4s USDT</button></th>
+            <th scope="col" class="num"><button type="button" class="sort-button" data-strategy-sort="markout_8s" title="Fills at least 8s old, marked to the PnL mark 8s after each, in USDT, net of fees">MO 8s USDT</button></th>
+            <th scope="col" class="num"><button type="button" class="sort-button" data-strategy-sort="markout_16s" title="Fills at least 16s old, marked to the PnL mark 16s after each, in USDT, net of fees">MO 16s USDT</button></th>
           </tr>
         </thead>
         <tbody id="strategy-panel"></tbody>
       </table>
     </div>
   </details>
+  <div id="hover-detail" class="hover-detail" role="tooltip" hidden></div>
   <div id="strategy-divider" class="strategy-divider" role="separator" tabindex="0"
        aria-label="Resize strategy table" aria-orientation="horizontal"
        aria-controls="strategy-grid-scroll" title="Drag to resize; double-click to reset"></div>
@@ -82,6 +105,14 @@
           <button type="button" class="view-seg" data-market-sort-live title="Move instruments with live running strategies to the front, preserving relative order">Traded First</button>
         </div>
         <div class="toolbar-spacer" aria-hidden="true"></div>
+        <label for="book-refresh" title="Minimum time between order book redraws">Book refresh</label>
+        <select id="book-refresh">
+          <option value="0">Live</option>
+          <option value="250">250 ms</option>
+          <option value="500">500 ms</option>
+          <option value="1000">1 s</option>
+          <option value="2000">2 s</option>
+        </select>
         <div class="levels-control" role="group" aria-label="Book levels">
           <label for="levels-input">Levels</label>
           <button type="button" id="levels-decrease" aria-label="Show fewer levels">−</button>
@@ -97,7 +128,17 @@
           <span class="log-title" id="chart-title">Chart</span>
           <button type="button" id="chart-close" aria-label="Close chart">Close</button>
         </div>
+        <div id="history-controls" class="history-controls" hidden>
+          <label>Window <select id="history-hours"><option value="run">Run</option><option value="6h">6h</option><option value="24h" selected>24h</option><option value="3d">3d</option><option value="7d">7d</option><option value="30d">30d</option><option value="all">All</option></select></label>
+          <button id="history-older">Earlier</button><button id="history-newer">Later</button>
+          <span id="history-dates"></span>
+        </div>
         <div class="chart-body" id="chart-body"></div>
+        <div id="history-fills" class="history-controls" hidden>
+          <label>Fill <select id="history-fill"></select></label>
+          <button id="fills-newer">Newer fills</button><button id="fills-older">Older fills</button>
+          <div id="fill-markouts"></div>
+        </div>
       </section>
       <section class="log-viewer" id="log-viewer" aria-labelledby="log-title" hidden>
         <div class="log-header">

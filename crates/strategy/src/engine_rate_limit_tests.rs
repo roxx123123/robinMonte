@@ -76,8 +76,8 @@ fn submit(side: Side, price: f64) -> OrderIntent {
     }
 }
 
-fn modify(side: Side, price: f64) -> OrderIntent {
-    OrderIntent::ModifyLimit {
+fn amend(side: Side, price: f64) -> OrderIntent {
+    OrderIntent::AmendLimit {
         actor_id: "Quoter:q".into(),
         instrument: INSTRUMENT.into(),
         side,
@@ -265,15 +265,15 @@ fn a_strategy_set_back_to_normal_stops_again() {
     }
 }
 
-/// While submits are muted a modify cannot move the order, so the order is
+/// While submits are muted an amend cannot move the order, so the order is
 /// cancelled instead.
 #[test]
-fn a_modify_while_muted_cancels_the_order() {
+fn an_amend_while_muted_cancels_the_order() {
     let mut engine = engine();
     let bid = resting(&mut engine, Side::Buy, 99.0, T0);
     refuse_submit(&mut engine, Side::Sell, 101.0, T0 + MS);
     let requests = engine
-        .apply_order_intents(vec![modify(Side::Buy, 98.5)], T0 + 2 * MS)
+        .apply_order_intents(vec![amend(Side::Buy, 98.5)], T0 + 2 * MS)
         .unwrap();
     assert!(
         matches!(

@@ -44,6 +44,13 @@ impl LocalBook {
         }
     }
 
+    pub(crate) fn top_levels(&self, count: usize) -> (Vec<Level>, Vec<Level>) {
+        (
+            self.bids.iter().rev().take(count).map(level).collect(),
+            self.asks.iter().take(count).map(level).collect(),
+        )
+    }
+
     /// Every level, best first on each side, as a venue snapshot lists them.
     pub(crate) fn image(&self) -> (Vec<Level>, Vec<Level>) {
         (

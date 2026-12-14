@@ -27,6 +27,8 @@
 //!   positive, or the book is crossed. A locked book (bid == ask) gives the
 //!   shared price.
 
+pub(super) mod guarded;
+
 use monte_config::SignalConfig;
 use monte_core::{InstrumentId, Side, SignalId};
 use monte_feed::{Feed, FeedBookLevel, FeedBookUpdate, FeedMultiLevelBookUpdate};
@@ -59,6 +61,7 @@ impl From<&FeedBookLevel> for Level {
 
 #[derive(Clone, Debug)]
 struct MicropriceSignal {
+    midpoint_only: bool,
     id: SignalId,
     instrument: InstrumentId,
     book_update_subscriptions: Vec<InstrumentId>,
@@ -138,10 +141,13 @@ impl MicropriceSignal {
     }
 
     fn from_kept_levels(&self, own: Option<&OwnRestingOrders>) -> Option<f64> {
-        microprice(
-            best_without_own(&self.bids, Side::Buy, own),
-            best_without_own(&self.asks, Side::Sell, own),
-        )
+        let bid = best_without_own(&self.bids, Side::Buy, own)?;
+        let ask = best_without_own(&self.asks, Side::Sell, own)?;
+        if self.midpoint_only {
+            return (bid.price > 0.0 && bid.price <= ask.price)
+                .then(|| (bid.price + ask.price) / 2.0);
+        }
+        microprice(Some(bid), Some(ask))
     }
 }
 
@@ -192,9 +198,27 @@ impl MutableSignalState for MicropriceSignal {
 pub(crate) fn build_microprice_signal(
     config: &SignalConfig,
 ) -> Result<Box<dyn Signal>, BuildError> {
+    build_book_price(
+        config,
+        optional_bool_param(config, "exclude_own_orders", false)?,
+        false,
+    )
+}
+
+pub(super) fn build_excluding_midpoint(
+    config: &SignalConfig,
+) -> Result<Box<dyn Signal>, BuildError> {
+    build_book_price(config, true, true)
+}
+
+fn build_book_price(
+    config: &SignalConfig,
+    exclude_own_orders: bool,
+    midpoint_only: bool,
+) -> Result<Box<dyn Signal>, BuildError> {
     let instrument: InstrumentId = required_string_param(config, "instrument")?.into();
-    let exclude_own_orders = optional_bool_param(config, "exclude_own_orders", false)?;
     Ok(Box::new(MicropriceSignal {
+        midpoint_only,
         id: required_id(config)?,
         book_update_subscriptions: vec![instrument.clone()],
         own_resting_order_subscriptions: if exclude_own_orders {
@@ -257,6 +281,37 @@ mod tests {
 
     fn own(orders: &[(Side, f64, f64)]) -> OwnRestingOrders {
         OwnRestingOrders::from_orders(orders.iter().copied())
+    }
+
+    #[test]
+    fn midpoint_reprices_when_our_orders_alone_change_the_top() {
+        let id = "Midpoint:external";
+        let mut graph = SignalGraph::from_configs(
+            &[signal_config(
+                id,
+                "Midpoint",
+                vec![
+                    ("instrument", json!("EX.A")),
+                    ("exclude_own_orders", json!(true)),
+                ],
+            )],
+            &SignalRegistry::with_builtins(),
+        )
+        .unwrap();
+        let instrument = InstrumentId::from("EX.A");
+        apply_book_from_levels(
+            &mut graph,
+            "EX.A",
+            vec![(100., 4.), (99., 6.)],
+            vec![(102., 2.)],
+        );
+        assert_close(value(&graph, id), 101.);
+        graph.set_own_resting_orders(&instrument, own(&[(Side::Buy, 100., 4.)]));
+        assert_close(value(&graph, id), 100.5);
+        graph.set_own_resting_orders(&instrument, own(&[(Side::Sell, 102., 2.)]));
+        assert_eq!(value(&graph, id), None);
+        graph.set_own_resting_orders(&instrument, own(&[]));
+        assert_close(value(&graph, id), 101.);
     }
 
     #[test]

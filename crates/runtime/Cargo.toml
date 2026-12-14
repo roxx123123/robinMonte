@@ -15,6 +15,7 @@ profiling = [
 ]
 
 [dependencies]
+rusqlite = { version = "0.37", features = ["bundled"] }
 monte-config.workspace = true
 monte-core.workspace = true
 monte-engine.workspace = true
@@ -34,7 +35,6 @@ serde_json.workspace = true
 tikv-jemallocator.workspace = true
 libc.workspace = true
 
-[dev-dependencies]
 monte-actors.workspace = true
 
 [lints]

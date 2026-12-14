@@ -164,6 +164,9 @@ fn cors_headers_require_an_allowed_origin() {
         control_token: None,
         embed_control_token: false,
         default_query: None,
+        layouts: None,
+        trade_access: None,
+        restart_units: Default::default(),
         show_help: false,
     };
 
@@ -372,6 +375,28 @@ fn a_read_only_viewer_refuses_strategy_control() {
 
     assert!(response.starts_with("HTTP/1.1 403 Forbidden\r\n"));
     assert!(response.contains(r#""accepted":false"#));
+}
+
+#[test]
+fn process_restart_is_only_available_for_configured_strategies() {
+    let mut config = test_config();
+    config.restart_units.insert("Strategy:test".into(), "monte-strategy-test.service".into());
+    let page = http_exchange(config.clone(), "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    assert!(page.contains(r#"name="live-viewer-restart-strategies" content="Strategy:test""#));
+    assert!(!page.contains("monte-strategy-test.service"));
+    let body = r#"{"strategy_id":"Strategy:other","command":"restart_process","unit":"monte-strategy-test.service"}"#;
+    let post = format!(
+        "POST /strategy-control HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Control-Token: test-control-token\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let response = http_exchange(config.clone(), &post);
+    assert!(response.contains(r#""accepted":false"#));
+    assert!(response.contains("process restart is unavailable for this strategy"));
+    config.read_only = true;
+    let response = http_exchange(config.clone(), &post);
+    assert!(response.starts_with("HTTP/1.1 403 Forbidden"));
+    let page = http_exchange(config, "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    assert!(!page.contains(r#"name="live-viewer-restart-strategies" content="#));
 }
 
 #[test]
@@ -877,6 +902,112 @@ fn http_exchange(config: ViewerConfig, request: &str) -> String {
     response
 }
 
+#[test]
+fn layout_is_saved_for_the_authenticated_account() {
+    let mut nonce = [0_u8; 16];
+    getrandom::fill(&mut nonce).unwrap();
+    let directory = std::env::temp_dir().join(format!("monte-layout-{}", hex::encode(nonce)));
+    std::fs::create_dir(&directory).unwrap();
+    let mut config = test_config();
+    config.layouts = Some(crate::layout::LayoutStore::new(
+        directory.clone(),
+        "test-proxy".into(),
+    ));
+    config.default_query = Some("levels=8".into());
+    config.read_only = true;
+    let request = |method: &str,
+                   path: &str,
+                   account: &str,
+                   token: &str,
+                   extra: &str,
+                   body: &str| {
+        http_exchange(
+            config.clone(),
+            &format!(
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nX-Live-Viewer-Account: {account}\r\nX-Live-Viewer-Layout-Token: {token}\r\n{extra}Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+    };
+    let write = "X-Live-Viewer-Layout-Write: 1\r\n";
+    let layout = "markets=BINANCE.BTCUSDT&view=both&theme=light&strategy-height=300";
+    for (token, extra) in [
+        ("wrong", write),
+        ("test-proxy", ""),
+        (
+            "test-proxy",
+            "X-Live-Viewer-Account: another\r\nX-Live-Viewer-Layout-Write: 1\r\n",
+        ),
+    ] {
+        assert!(
+            request("POST", "/layout", "alice", token, extra, layout).starts_with("HTTP/1.1 403")
+        );
+    }
+    let saved = request("POST", "/layout", "alice", "test-proxy", write, layout);
+    assert!(saved.starts_with("HTTP/1.1 204"));
+    assert!(
+        request(
+            "POST",
+            "/layout",
+            "alice",
+            "test-proxy",
+            write,
+            "view=grid\r\n"
+        )
+        .starts_with("HTTP/1.1 400")
+    );
+    let restored = request("GET", "/", "alice", "test-proxy", "", "");
+    assert!(restored.contains(&format!("Location: /?{layout}\r\n")));
+    assert!(restored.contains("Cache-Control: no-store\r\n"));
+    for (account, token) in [("bob", "test-proxy"), ("alice", "wrong")] {
+        let response = request("GET", "/", account, token, "", "");
+        assert!(response.contains("Location: /?levels=8\r\n"));
+        assert!(!response.contains(layout));
+    }
+    let explicit = request("GET", "/?view=grid", "alice", "test-proxy", "", "");
+    assert!(explicit.contains(&format!("Location: /?{layout}\r\n")));
+    let reopened = request("GET", &format!("/?{layout}"), "alice", "test-proxy", "", "");
+    assert!(reopened.starts_with("HTTP/1.1 200"));
+    assert!(reopened.contains("id=\"save-layout\">"));
+    let direct = request("GET", "/?view=grid", "alice", "wrong", "", "");
+    assert!(direct.contains("id=\"save-layout\" hidden>"));
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn trading_defaults_on_and_persists_account_lock_until_verified_unlock() {
+    let mut config = test_config();
+    config.control_token = None;
+    config.embed_control_token = false;
+    let directory = std::env::temp_dir().join(format!("monte-mode-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    config.layouts = Some(crate::layout::LayoutStore::new(directory.clone(), "proxy-token".into()));
+    config.trade_access = Some(crate::trade_access::TradeAccess::new("operator".into()).unwrap());
+    let request = |method: &str, path: &str, account: &str, headers: &str| {
+        http_exchange(config.clone(), &format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Live-Viewer-Account: {account}\r\nX-Live-Viewer-Layout-Token: proxy-token\r\n{headers}\r\n"
+        ))
+    };
+    let intent = "X-Live-Viewer-Trade-Intent: 1\r\n";
+    let unlock = format!("{intent}X-Live-Viewer-Password-Verified: 1\r\n");
+    let page = |account| request("GET", "/?levels=7", account, "");
+    assert!(page("operator").contains("class=\"read-only-tag\" hidden"));
+    assert!(page("observer").contains("id=\"trade-mode\" hidden"));
+    assert!(request("POST", "/trade-mode/lock", "operator", intent).starts_with("HTTP/1.1 204"));
+    for response in [
+        request("POST", "/trade-mode/unlock", "operator", intent),
+        request("POST", "/trade-mode/unlock", "observer", &unlock),
+        request("POST", "/strategy-control", "operator", intent),
+    ] {
+        assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+    }
+    assert!(page("operator").contains("class=\"read-only-tag\">"));
+    assert!(request("POST", "/trade-mode/unlock", "operator", &unlock).starts_with("HTTP/1.1 204"));
+    assert!(page("operator").contains("class=\"read-only-tag\" hidden"));
+    assert!(request("POST", "/strategy-control", "operator", "").starts_with("HTTP/1.1 403"));
+    std::fs::remove_dir(directory).unwrap();
+}
+
 fn test_config() -> ViewerConfig {
     ViewerConfig {
         bind_addr: "127.0.0.1:8787".to_owned(),
@@ -891,6 +1022,9 @@ fn test_config() -> ViewerConfig {
         control_token: Some("test-control-token".to_owned()),
         embed_control_token: true,
         default_query: None,
+        layouts: None,
+        trade_access: None,
+        restart_units: Default::default(),
         show_help: false,
     }
 }

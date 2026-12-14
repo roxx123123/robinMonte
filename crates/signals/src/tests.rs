@@ -700,3 +700,37 @@ fn validation_registry_includes_custom_signal_types() {
         Some(SignalValue::Number(42.0))
     );
 }
+
+#[test]
+fn reference_price_moves_immediately_and_basis_only_on_seconds() {
+    use super::test_support::assert_signal_number_close;
+    let configs: Vec<SignalConfig> = serde_json::from_value(serde_json::json!([
+        {"id":"Midpoint:r","type":"Midpoint","instrument":"EX.R"},
+        {"id":"Midpoint:l","type":"Midpoint","instrument":"EX.L","exclude_own_orders":true},
+        {"id":"LinearCombination:g","type":"LinearCombination","signals":["Midpoint:l","Midpoint:r"],"weights":[1,-1]},
+        {"id":"TimeClock:c","type":"TimeClock","interval_seconds":1},
+        {"id":"Constant:n","type":"Constant","value":60},
+        {"id":"EMA:b","type":"EMA","input":"LinearCombination:g","clock":"TimeClock:c","length":"Constant:n"},
+        {"id":"LinearCombination:f","type":"LinearCombination","signals":["Midpoint:r","EMA:b","Midpoint:l"],"weights":[1,1,0]}
+    ])).unwrap();
+    let mut graph = SignalGraph::from_configs(&configs, &SignalRegistry::with_builtins()).unwrap();
+    let fv = "LinearCombination:f";
+    let id = SignalId::from(fv);
+    let second = 1_000_000_000;
+    apply_book_from_levels(&mut graph, "EX.L", vec![(100., 1.)], vec![(102., 2.)]);
+    apply_book_from_levels(&mut graph, "EX.R", vec![(99., 1.)], vec![(101., 2.)]);
+    assert!(!graph.is_valid(&id));
+    graph.on_time_clock(second, &[second]);
+    graph.on_time_clock_cleanup();
+    assert!(graph.is_valid(&id));
+    assert_signal_number_close(&graph, fv, 101.);
+    apply_book_from_levels(&mut graph, "EX.R", vec![(100., 1.)], vec![(102., 2.)]);
+    assert_signal_number_close(&graph, fv, 102.);
+    let updates = apply_book_from_levels(&mut graph, "EX.R", vec![(100., 9.)], vec![(102., 2.)]);
+    assert!(!updates.iter().any(|n| n.id == id));
+    graph.on_time_clock(2 * second, &[second]);
+    graph.on_time_clock_cleanup();
+    assert_signal_number_close(&graph, fv, 102. - 2. / 61.);
+    apply_book_from_levels(&mut graph, "EX.L", vec![], vec![(102., 2.)]);
+    assert!(!graph.is_valid(&id));
+}

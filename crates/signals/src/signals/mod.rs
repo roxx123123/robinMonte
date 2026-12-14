@@ -105,3 +105,4 @@ mod tests {
         assert_eq!(ema_alpha(9.0), 0.2);
     }
 }
+pub(crate) use microprice::guarded::build as build_guarded_reference;

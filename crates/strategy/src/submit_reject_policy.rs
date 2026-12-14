@@ -149,7 +149,7 @@ impl SubmitRejectPolicy {
     }
 
     pub fn allows_intent(&mut self, intent: &OrderIntent, timestamp: Timestamp) -> bool {
-        if let OrderIntent::ModifyLimit {
+        if let OrderIntent::AmendLimit {
             actor_id,
             instrument,
             side,
@@ -157,7 +157,7 @@ impl SubmitRejectPolicy {
             quantity,
         } = intent
         {
-            // A modify submits a GTC limit with the old order's post-only
+            // An amend submits a GTC limit with the old order's post-only
             // flag, which the intent does not carry, so a matching reject with
             // either flag blocks it.
             return [false, true].into_iter().all(|post_only| {
@@ -308,7 +308,7 @@ impl SubmitRejectPolicy {
                 *limit_price,
                 *quantity,
             )),
-            OrderIntent::ModifyLimit { .. }
+            OrderIntent::AmendLimit { .. }
             | OrderIntent::Cancel { .. }
             | OrderIntent::CancelOrder { .. }
             | OrderIntent::CancelAllForActor { .. } => None,
@@ -484,15 +484,15 @@ mod tests {
         assert!(policy.allows_intent(&submit(Side::Buy, 100.0, 1.0), 5 * NANOS_PER_SECOND + 10));
     }
 
-    /// A rejected modify is a rejected submit of its new order, so the same
-    /// modify, or a submit of that order, waits out the same cooldowns.
+    /// A rejected amend is a rejected submit of its new order, so the same
+    /// amend, or a submit of that order, waits out the same cooldowns.
     #[test]
-    fn a_reject_blocks_the_matching_modify_too() {
+    fn a_reject_blocks_the_matching_amend_too() {
         let mut policy = policy();
         policy.record_rejected_order(&live_order(Side::Buy, 100.0, 1.0), &venue_error(), 10);
 
-        assert!(!policy.allows_intent(&modify(Side::Buy, 100.0, 1.0), 11));
-        assert!(policy.allows_intent(&modify(Side::Buy, 100.01, 1.0), 11));
+        assert!(!policy.allows_intent(&amend(Side::Buy, 100.0, 1.0), 11));
+        assert!(policy.allows_intent(&amend(Side::Buy, 100.01, 1.0), 11));
 
         for (idx, price) in [100.01, 100.02].into_iter().enumerate() {
             policy.record_rejected_order(
@@ -501,8 +501,8 @@ mod tests {
                 12 + idx as Timestamp,
             );
         }
-        assert!(!policy.allows_intent(&modify(Side::Buy, 100.03, 1.0), 14));
-        assert!(policy.allows_intent(&modify(Side::Sell, 100.03, 1.0), 14));
+        assert!(!policy.allows_intent(&amend(Side::Buy, 100.03, 1.0), 14));
+        assert!(policy.allows_intent(&amend(Side::Sell, 100.03, 1.0), 14));
     }
 
     #[test]
@@ -749,8 +749,8 @@ mod tests {
         }
     }
 
-    fn modify(side: Side, price: f64, quantity: f64) -> OrderIntent {
-        OrderIntent::ModifyLimit {
+    fn amend(side: Side, price: f64, quantity: f64) -> OrderIntent {
+        OrderIntent::AmendLimit {
             actor_id: ActorId::from("Quoter:q"),
             instrument: InstrumentId::from("KURU1.XAUT0USDC"),
             side,

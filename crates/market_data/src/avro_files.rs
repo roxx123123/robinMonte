@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use apache_avro::{Codec, Reader, Writer, types::Value as AvroValue};
-use chrono::Datelike;
+use chrono::{Datelike, TimeZone, Utc};
 use serde_json::json;
 use std::{
     env,
@@ -21,23 +21,26 @@ pub struct AvroFileWindow {
     pub stop_ns: Option<i64>,
 }
 
-pub fn floor_to_utc_day_start(timestamp_ns: i64) -> i64 {
-    timestamp_ns.div_euclid(DAY_NS) * DAY_NS
+const OFFSET_NS: i64 = DAY_NS / 3; // UTC+8
+
+pub fn partition_day_start(timestamp_ns: i64) -> i64 {
+    timestamp_ns.saturating_sub((timestamp_ns.rem_euclid(DAY_NS) + OFFSET_NS) % DAY_NS)
 }
 
-pub fn next_utc_day_start(timestamp_ns: i64) -> i64 {
-    floor_to_utc_day_start(timestamp_ns) + DAY_NS
+pub fn next_partition_day_start(timestamp_ns: i64) -> i64 {
+    partition_day_start(timestamp_ns) + DAY_NS
 }
 
 pub fn live_segment_end_for(segment_start_ns: i64, segment_duration_ns: Option<i64>) -> i64 {
     let Some(segment_duration_ns) = segment_duration_ns.filter(|duration_ns| *duration_ns > 0)
     else {
-        return next_utc_day_start(segment_start_ns);
+        return next_partition_day_start(segment_start_ns);
     };
     segment_start_ns
         .div_euclid(segment_duration_ns)
         .saturating_add(1)
         .saturating_mul(segment_duration_ns)
+        .min(next_partition_day_start(segment_start_ns))
 }
 
 pub fn live_segment_start_for(
@@ -47,17 +50,17 @@ pub fn live_segment_start_for(
 ) -> i64 {
     let Some(segment_duration_ns) = segment_duration_ns.filter(|duration_ns| *duration_ns > 0)
     else {
-        let first_segment_end_ns = next_utc_day_start(recording_start_ns);
+        let first_segment_end_ns = next_partition_day_start(recording_start_ns);
         if timestamp_ns < first_segment_end_ns {
             return recording_start_ns;
         }
-        return floor_to_utc_day_start(timestamp_ns);
+        return partition_day_start(timestamp_ns);
     };
     let first_segment_end_ns = live_segment_end_for(recording_start_ns, Some(segment_duration_ns));
     if timestamp_ns < first_segment_end_ns {
         return recording_start_ns;
     }
-    timestamp_ns.div_euclid(segment_duration_ns) * segment_duration_ns
+    (timestamp_ns.div_euclid(segment_duration_ns) * segment_duration_ns).max(partition_day_start(timestamp_ns))
 }
 
 /// Name a finalized file for the interval it actually covers, `start_ns` to
@@ -453,8 +456,9 @@ pub fn discover_avro_files(
     let search_end_ns = end_ns.saturating_add(FILE_SEARCH_SLACK_NS);
 
     let mut files = Vec::new();
-    let mut day_start_ns = floor_to_utc_day_start(search_start_ns);
-    let end_day_start_ns = floor_to_utc_day_start(search_end_ns);
+    // Older archives use UTC directory dates. Include that directory when it differs.
+    let mut day_start_ns = partition_day_start(search_start_ns.saturating_sub(OFFSET_NS));
+    let end_day_start_ns = partition_day_start(search_end_ns);
     while day_start_ns <= end_day_start_ns {
         let day_dir = dated_partition_dir(partition_root, day_start_ns)?;
         if day_dir.exists() {
@@ -732,14 +736,16 @@ fn window_overlaps(
         .unwrap_or(true)
 }
 
+pub fn partition_dir(root: &Path, timestamp_ns: i64) -> PathBuf {
+    let offset = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
+    let date = Utc.timestamp_nanos(timestamp_ns).with_timezone(&offset);
+    root.join(format!("{:04}", date.year()))
+        .join(format!("{:02}", date.month()))
+        .join(format!("{:02}", date.day()))
+}
+
 pub fn dated_partition_dir(root: &Path, timestamp_ns: i64) -> Result<PathBuf> {
-    let seconds = timestamp_ns.div_euclid(1_000_000_000);
-    let dt = chrono::DateTime::from_timestamp(seconds, 0)
-        .ok_or_else(|| anyhow!("timestamp out of range: {timestamp_ns}"))?;
-    Ok(root
-        .join(format!("{:04}", dt.year()))
-        .join(format!("{:02}", dt.month()))
-        .join(format!("{:02}", dt.day())))
+    Ok(partition_dir(root, timestamp_ns))
 }
 
 #[cfg(test)]

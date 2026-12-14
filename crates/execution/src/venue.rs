@@ -61,7 +61,7 @@ pub trait ExecutionVenue {
     fn submit(&mut self, request: SubmitOrderRequest) -> Result<(), ExecutionError>;
     fn cancel(&mut self, request: CancelOrderRequest) -> Result<(), ExecutionError>;
     /// Cancel the parent and submit its replacement. Venues with a native
-    /// modify override this to send both as one request and report the outcome
+    /// amend override this to send both as one request and report the outcome
     /// with [`crate::Replacement`]; the default sends the cancel, then the
     /// submit, and their events arrive as for any cancel and submit.
     fn replace(&mut self, request: ReplaceOrderRequest) -> Result<(), ExecutionError> {

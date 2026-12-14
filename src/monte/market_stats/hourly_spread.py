@@ -386,7 +386,7 @@ def arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--date",
-        help="UTC date to compute, YYYY-MM-DD. Defaults to yesterday UTC.",
+        help="UTC+8 date to compute, YYYY-MM-DD. Defaults to yesterday UTC+8.",
     )
     parser.add_argument(
         "--instrument",

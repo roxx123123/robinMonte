@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from monte.project_time import PROJECT_TIMEZONE
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import mmap
@@ -161,7 +162,7 @@ def _viewer_timestamp(value: int | str | datetime) -> int | str:
     if isinstance(value, datetime):
         timestamp = value
         if timestamp.tzinfo is None:
-            timestamp = timestamp.replace(tzinfo=timezone.utc)
+            timestamp = timestamp.replace(tzinfo=PROJECT_TIMEZONE)
         return timestamp.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
     raw = str(value).strip()
@@ -172,7 +173,7 @@ def _viewer_timestamp(value: int | str | datetime) -> int | str:
         raw = f"{raw[:-1]}+00:00"
     parsed = datetime.fromisoformat(raw)
     if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
+        parsed = parsed.replace(tzinfo=PROJECT_TIMEZONE)
     return parsed.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 

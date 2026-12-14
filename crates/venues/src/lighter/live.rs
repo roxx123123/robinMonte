@@ -430,11 +430,11 @@ impl Session {
                     self.output.emit_all(command.rejected(now, reason));
                 }
             },
-            // The capability table gives Lighter no modify, so the order
+            // The capability table gives Lighter no amend, so the order
             // manager never sends one.
             WorkerCommand::Replace(_) => self.output.emit_all(command.rejected(
                 now,
-                RejectReason::InvalidOrder("Lighter order entry does not modify orders".to_owned()),
+                RejectReason::InvalidOrder("Lighter order entry does not amend orders".to_owned()),
             )),
             // One `CancelAllOrders` for the market for already-sent orders;
             // unsent orders are cancelled locally and Lighter reports each

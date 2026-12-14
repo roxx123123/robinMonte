@@ -80,7 +80,7 @@ impl LighterAccountType {
 pub struct OrderBookExchangeSimulatorConfig {
     pub submit_latency_to_md_ms: u64,
     pub cancel_latency_to_md_ms: u64,
-    pub modify_latency_to_md_ms: u64,
+    pub amend_latency_to_md_ms: u64,
     pub fill_delta_vs_md_ms: i64,
     /// On a level venue, the share of a level's canceled quantity that was
     /// ahead of an order of ours is `(ahead / level) ^ exponent`. 1 spreads
@@ -162,7 +162,7 @@ impl OrderBookExchangeSimulatorConfig {
         Self {
             submit_latency_to_md_ms,
             cancel_latency_to_md_ms,
-            modify_latency_to_md_ms: cancel_latency_to_md_ms,
+            amend_latency_to_md_ms: cancel_latency_to_md_ms,
             fill_delta_vs_md_ms: 0,
             level_cancel_ahead_exponent: DEFAULT_LEVEL_CANCEL_AHEAD_EXPONENT,
             fees: FeeBps::ZERO,
@@ -195,8 +195,8 @@ impl OrderBookExchangeSimulatorConfig {
         self
     }
 
-    pub fn with_modify_latency_to_md_ms(mut self, modify_latency_to_md_ms: u64) -> Self {
-        self.modify_latency_to_md_ms = modify_latency_to_md_ms;
+    pub fn with_amend_latency_to_md_ms(mut self, amend_latency_to_md_ms: u64) -> Self {
+        self.amend_latency_to_md_ms = amend_latency_to_md_ms;
         self
     }
 
@@ -249,8 +249,8 @@ impl OrderBookExchangeSimulatorConfig {
             required_ms,
         )?;
         self.validate_latency(
-            "modify_latency_to_md_ms",
-            self.modify_latency_to_md_ms,
+            "amend_latency_to_md_ms",
+            self.amend_latency_to_md_ms,
             required_ms,
         )?;
         Ok(())
@@ -288,8 +288,8 @@ impl OrderBookExchangeSimulatorConfig {
         self.cancel_latency_to_md_ms.saturating_mul(NS_PER_MS)
     }
 
-    pub(crate) fn modify_latency_ns(self) -> Timestamp {
-        self.modify_latency_to_md_ms.saturating_mul(NS_PER_MS)
+    pub(crate) fn amend_latency_ns(self) -> Timestamp {
+        self.amend_latency_to_md_ms.saturating_mul(NS_PER_MS)
     }
 
     pub(crate) fn fill_visible_timestamp(self, timestamp: Timestamp) -> Timestamp {

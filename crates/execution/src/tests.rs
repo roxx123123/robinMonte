@@ -132,8 +132,90 @@ fn accepted_and_cancel_lifecycle_updates_status() {
     assert_eq!(order.remaining_quantity, 0.0);
 }
 
-fn modify_bid(price: f64, quantity: f64) -> OrderIntent {
-    OrderIntent::ModifyLimit {
+#[test]
+fn aster_reissues_a_pending_cancel_without_losing_the_original_attempt() {
+    let mut manager = OrderManager::new("Strategy:test");
+    let actor_id = ActorId::from("Quoter:q1");
+    let instrument = InstrumentId::from("ASTER.TESTUSDTP");
+    let submitted = manager
+        .apply_intents(
+            [OrderIntent::SubmitLimit {
+                actor_id: actor_id.clone(),
+                instrument: instrument.clone(),
+                side: Side::Buy,
+                price: 99.5,
+                quantity: 10.0,
+                post_only: true,
+            }],
+            100,
+        )
+        .unwrap();
+    let id = submitted[0].internal_order_id().clone();
+    manager
+        .apply_order_event(OrderEvent::Accepted {
+            timestamp: 110,
+            internal_order_id: id.clone(),
+            venue_order_id: VenueOrderId::from("1"),
+            transaction_hash: None,
+        })
+        .unwrap();
+    let cancel = OrderIntent::CancelOrder {
+        actor_id,
+        instrument,
+        internal_order_id: id.clone(),
+    };
+    let first = manager.apply_intents([cancel.clone()], 200).unwrap();
+    assert_eq!(first.len(), 1);
+    assert!(
+        manager
+            .apply_intents([cancel.clone()], 201)
+            .unwrap()
+            .is_empty()
+    );
+    let retry = manager
+        .apply_intents([cancel.clone()], 100_000_200)
+        .unwrap();
+    assert_eq!(retry.len(), 1);
+    assert_eq!(retry[0].internal_order_id(), &id);
+    manager.revert_unsent_requests(&retry);
+    assert_eq!(status(&manager, &id), OrderStatus::PendingCancel);
+    manager
+        .apply_order_event(OrderEvent::Filled {
+            timestamp: 300,
+            internal_order_id: id.clone(),
+            fill_id: "partial".into(),
+            liquidity: FillLiquidity::Passive,
+            side: Side::Buy,
+            price: 99.5,
+            quantity: 1.0,
+            fee_quote: 0.0,
+            transaction_hash: None,
+            left_book: false,
+        })
+        .unwrap();
+    assert!(
+        manager
+            .apply_intents([cancel.clone()], 100_000_301)
+            .unwrap()
+            .is_empty()
+    );
+    manager
+        .apply_order_event(OrderEvent::CancelAccepted {
+            timestamp: 100_000_201,
+            internal_order_id: id.clone(),
+            transaction_hash: None,
+        })
+        .unwrap();
+    assert!(
+        manager
+            .apply_intents([cancel], 200_000_200)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+fn amend_bid(price: f64, quantity: f64) -> OrderIntent {
+    OrderIntent::AmendLimit {
         actor_id: ActorId::from("Quoter:q1"),
         instrument: InstrumentId::from("KURU1.MONUSDC"),
         side: Side::Buy,
@@ -155,13 +237,13 @@ fn status(manager: &OrderManager, internal_order_id: &InternalOrderId) -> OrderS
 }
 
 #[test]
-fn modify_cancels_the_parent_and_submits_a_new_order() {
+fn amend_cancels_the_parent_and_submits_a_new_order() {
     let mut manager = manager_with_live_bid();
     let parent = InternalOrderId::from("Strategy:test|Quoter:q1|buy|1");
     let child = InternalOrderId::from("Strategy:test|Quoter:q1|buy|2");
 
     let requests = manager
-        .apply_intents([modify_bid(99.25, 6.0)], 120)
+        .apply_intents([amend_bid(99.25, 6.0)], 120)
         .unwrap();
 
     assert_eq!(
@@ -252,7 +334,7 @@ fn modify_cancels_the_parent_and_submits_a_new_order() {
     );
 }
 
-/// Only a modify names a parent. A cancel and a submit sent together, as in
+/// Only an amend names a parent. A cancel and a submit sent together, as in
 /// `cancel_and_submit`, are two unrelated orders to the venue, so the new
 /// order must not claim to replace the old one.
 #[test]
@@ -295,12 +377,12 @@ fn cancel_and_submit_does_not_name_a_parent() {
 }
 
 #[test]
-fn rejected_modify_leaves_the_parent_resting() {
+fn rejected_amend_leaves_the_parent_resting() {
     let mut manager = manager_with_live_bid();
     let parent = InternalOrderId::from("Strategy:test|Quoter:q1|buy|1");
     let child = InternalOrderId::from("Strategy:test|Quoter:q1|buy|2");
     manager
-        .apply_intents([modify_bid(99.25, 6.0)], 120)
+        .apply_intents([amend_bid(99.25, 6.0)], 120)
         .unwrap();
 
     let replacement = Replacement {
@@ -318,17 +400,17 @@ fn rejected_modify_leaves_the_parent_resting() {
     assert_eq!(status(&manager, &parent), OrderStatus::Resting);
     assert_eq!(manager.live_order(&parent).unwrap().price, 99.5);
     assert_eq!(status(&manager, &child), OrderStatus::Rejected);
-    // The failed modify is over: the parent is nobody's replacement target.
+    // The failed amend is over: the parent is nobody's replacement target.
     assert_eq!(manager.live_order(&parent).unwrap().replaced_by, None);
 }
 
 #[test]
-fn modify_of_an_order_that_fills_first_rejects_only_the_new_order() {
+fn amend_of_an_order_that_fills_first_rejects_only_the_new_order() {
     let mut manager = manager_with_live_bid();
     let parent = InternalOrderId::from("Strategy:test|Quoter:q1|buy|1");
     let child = InternalOrderId::from("Strategy:test|Quoter:q1|buy|2");
     manager
-        .apply_intents([modify_bid(99.25, 6.0)], 120)
+        .apply_intents([amend_bid(99.25, 6.0)], 120)
         .unwrap();
 
     manager
@@ -357,12 +439,12 @@ fn modify_of_an_order_that_fills_first_rejects_only_the_new_order() {
     assert_eq!(status(&manager, &child), OrderStatus::Rejected);
 }
 
-/// A crash seen live with a Quoter in `modify` mode: a cancel while a modify
-/// was in flight, then the modify's confirmation. The orders of a modify cannot
-/// be canceled or modified again until the venue answers, and the answer never
+/// A crash seen live with a Quoter in `amend` mode: a cancel while an amend
+/// was in flight, then the amend's confirmation. The orders of an amend cannot
+/// be canceled or amended again until the venue answers, and the answer never
 /// conflicts with them.
 #[test]
-fn modify_in_flight_waits_for_the_venue_before_the_next_action() {
+fn amend_in_flight_waits_for_the_venue_before_the_next_action() {
     let mut manager = manager_with_live_bid().with_cancel_identifier_for_instrument(
         "KURU1.MONUSDC",
         CancelOrderIdentifier::VenueOrderId,
@@ -370,11 +452,11 @@ fn modify_in_flight_waits_for_the_venue_before_the_next_action() {
     let parent = InternalOrderId::from("Strategy:test|Quoter:q1|buy|1");
     let child = InternalOrderId::from("Strategy:test|Quoter:q1|buy|2");
     manager
-        .apply_intents([modify_bid(99.25, 6.0)], 120)
+        .apply_intents([amend_bid(99.25, 6.0)], 120)
         .unwrap();
 
     let requests = manager
-        .apply_intents([cancel_bid(), modify_bid(99.0, 6.0)], 121)
+        .apply_intents([cancel_bid(), amend_bid(99.0, 6.0)], 121)
         .unwrap();
     assert!(requests.is_empty());
 
@@ -418,8 +500,8 @@ fn submit_bid_on(instrument: &str) -> OrderIntent {
     }
 }
 
-fn modify_bid_on(instrument: &str, price: f64) -> OrderIntent {
-    OrderIntent::ModifyLimit {
+fn amend_bid_on(instrument: &str, price: f64) -> OrderIntent {
+    OrderIntent::AmendLimit {
         actor_id: ActorId::from("Quoter:q1"),
         instrument: InstrumentId::from(instrument),
         side: Side::Buy,
@@ -428,21 +510,21 @@ fn modify_bid_on(instrument: &str, price: f64) -> OrderIntent {
     }
 }
 
-/// Hyperliquid applies a modify to whichever order holds the client order ID
-/// when it arrives, so the new order of an unanswered modify can be modified
+/// Hyperliquid applies an amend to whichever order holds the client order ID
+/// when it arrives, so the new order of an unanswered amend can be amended
 /// again; the chain resolves to the last one.
 #[test]
-fn pipelined_modifies_chain_on_a_venue_that_allows_them() {
+fn pipelined_amends_chain_on_a_venue_that_allows_them() {
     let instrument = "HYPERLIQUID.MONUSDCP";
     let mut manager = live_bid_on(instrument);
     let [parent, first, second, third] =
         [1, 2, 3, 4].map(|n| InternalOrderId::from(format!("Strategy:test|Quoter:q1|buy|{n}")));
 
     manager
-        .apply_intents([modify_bid_on(instrument, 99.4)], 120)
+        .apply_intents([amend_bid_on(instrument, 99.4)], 120)
         .unwrap();
     let requests = manager
-        .apply_intents([modify_bid_on(instrument, 99.3)], 121)
+        .apply_intents([amend_bid_on(instrument, 99.3)], 121)
         .unwrap();
     let [OrderRequest::Replace(replace)] = requests.as_slice() else {
         panic!("expected one replace, got {requests:?}");
@@ -479,7 +561,7 @@ fn pipelined_modifies_chain_on_a_venue_that_allows_them() {
 
     // A replacement that would cross cancels the order it replaces.
     manager
-        .apply_intents([modify_bid_on(instrument, 99.6)], 140)
+        .apply_intents([amend_bid_on(instrument, 99.6)], 140)
         .unwrap();
     for event in (Replacement {
         parent: second.clone(),
@@ -501,8 +583,8 @@ fn pipelined_modifies_chain_on_a_venue_that_allows_them() {
     );
 }
 
-/// Once the order a chain of pipelined modifies started from fills, every
-/// modify in the chain is bound to fail: the first names a filled order, and
+/// Once the order a chain of pipelined amends started from fills, every
+/// amend in the chain is bound to fail: the first names a filled order, and
 /// each later one names an order that never rests. The chain is not extended,
 /// and once its rejects arrive the side is empty for a fresh submit.
 #[test]
@@ -512,10 +594,10 @@ fn a_pipelined_chain_on_a_filled_order_is_not_extended() {
     let [parent, first, second, third] =
         [1, 2, 3, 4].map(|n| InternalOrderId::from(format!("Strategy:test|Quoter:q1|buy|{n}")));
     manager
-        .apply_intents([modify_bid_on(instrument, 99.4)], 120)
+        .apply_intents([amend_bid_on(instrument, 99.4)], 120)
         .unwrap();
     manager
-        .apply_intents([modify_bid_on(instrument, 99.3)], 121)
+        .apply_intents([amend_bid_on(instrument, 99.3)], 121)
         .unwrap();
     assert_eq!(status(&manager, &second), OrderStatus::PendingSubmit);
 
@@ -536,10 +618,10 @@ fn a_pipelined_chain_on_a_filled_order_is_not_extended() {
     assert_eq!(status(&manager, &parent), OrderStatus::Filled);
     assert!(
         manager
-            .apply_intents([modify_bid_on(instrument, 99.2)], 126)
+            .apply_intents([amend_bid_on(instrument, 99.2)], 126)
             .unwrap()
             .is_empty(),
-        "a modify chained on a filled order was sent"
+        "an amend chained on a filled order was sent"
     );
     assert!(!manager.orders().contains_key(&third));
 
@@ -561,8 +643,8 @@ fn a_pipelined_chain_on_a_filled_order_is_not_extended() {
     );
 }
 
-/// A chain whose modify was refused is not extended either: the refused
-/// order never rests, so a modify naming it fails too.
+/// A chain whose amend was refused is not extended either: the refused
+/// order never rests, so an amend naming it fails too.
 #[test]
 fn a_pipelined_chain_on_a_rejected_order_is_not_extended() {
     let instrument = "HYPERLIQUID.MONUSDCP";
@@ -570,13 +652,13 @@ fn a_pipelined_chain_on_a_rejected_order_is_not_extended() {
     let [parent, first, second] =
         [1, 2, 3].map(|n| InternalOrderId::from(format!("Strategy:test|Quoter:q1|buy|{n}")));
     manager
-        .apply_intents([modify_bid_on(instrument, 99.4)], 120)
+        .apply_intents([amend_bid_on(instrument, 99.4)], 120)
         .unwrap();
     manager
-        .apply_intents([modify_bid_on(instrument, 99.3)], 121)
+        .apply_intents([amend_bid_on(instrument, 99.3)], 121)
         .unwrap();
 
-    // The first modify fails after cancelling the parent: neither rests.
+    // The first amend fails after cancelling the parent: neither rests.
     for event in (Replacement {
         parent: parent.clone(),
         child: first.clone(),
@@ -591,24 +673,24 @@ fn a_pipelined_chain_on_a_rejected_order_is_not_extended() {
     assert_eq!(status(&manager, &second), OrderStatus::PendingSubmit);
     assert!(
         manager
-            .apply_intents([modify_bid_on(instrument, 99.2)], 131)
+            .apply_intents([amend_bid_on(instrument, 99.2)], 131)
             .unwrap()
             .is_empty(),
-        "a modify chained on a rejected order was sent"
+        "an amend chained on a rejected order was sent"
     );
 }
 
-/// Elsewhere a modify waits for its answer, even where a pending order could
-/// be cancelled, and nowhere does a modify name a fresh unacknowledged submit.
+/// Elsewhere an amend waits for its answer, even where a pending order could
+/// be cancelled, and nowhere does an amend name a fresh unacknowledged submit.
 #[test]
-fn modifies_wait_for_their_answer_unless_the_venue_pipelines_them() {
+fn amends_wait_for_their_answer_unless_the_venue_pipelines_them() {
     let mut crystal = live_bid_on("CRYSTAL.MONUSDC");
     crystal
-        .apply_intents([modify_bid_on("CRYSTAL.MONUSDC", 99.4)], 120)
+        .apply_intents([amend_bid_on("CRYSTAL.MONUSDC", 99.4)], 120)
         .unwrap();
     assert!(
         crystal
-            .apply_intents([modify_bid_on("CRYSTAL.MONUSDC", 99.3)], 121)
+            .apply_intents([amend_bid_on("CRYSTAL.MONUSDC", 99.3)], 121)
             .unwrap()
             .is_empty()
     );
@@ -619,7 +701,7 @@ fn modifies_wait_for_their_answer_unless_the_venue_pipelines_them() {
         .unwrap();
     assert!(
         hyperliquid
-            .apply_intents([modify_bid_on("HYPERLIQUID.MONUSDCP", 99.4)], 101)
+            .apply_intents([amend_bid_on("HYPERLIQUID.MONUSDCP", 99.4)], 101)
             .unwrap()
             .is_empty()
     );
@@ -629,7 +711,7 @@ fn modifies_wait_for_their_answer_unless_the_venue_pipelines_them() {
 /// a venue that cancels by it cannot cancel the order, so it cannot replace it
 /// either.
 #[test]
-fn modify_waits_for_the_venue_order_id_the_cancel_needs() {
+fn amend_waits_for_the_venue_order_id_the_cancel_needs() {
     let mut manager = OrderManager::new("Strategy:test").with_cancel_identifier_for_instrument(
         "KURU1.MONUSDC",
         CancelOrderIdentifier::VenueOrderId,
@@ -665,7 +747,7 @@ fn modify_waits_for_the_venue_order_id_the_cancel_needs() {
     assert_eq!(status(&manager, &parent), OrderStatus::Resting);
     assert!(
         manager
-            .apply_intents([modify_bid(99.25, 6.0)], 110)
+            .apply_intents([amend_bid(99.25, 6.0)], 110)
             .unwrap()
             .is_empty()
     );
@@ -679,7 +761,7 @@ fn modify_waits_for_the_venue_order_id_the_cancel_needs() {
         })
         .unwrap();
     let requests = manager
-        .apply_intents([modify_bid(99.25, 6.0)], 112)
+        .apply_intents([amend_bid(99.25, 6.0)], 112)
         .unwrap();
     assert!(matches!(requests.as_slice(), [OrderRequest::Replace(_)]));
 }
@@ -689,7 +771,7 @@ fn a_cancel_ack_after_expiry_changes_nothing() {
     let mut manager = manager_with_live_bid();
     let parent = InternalOrderId::from("Strategy:test|Quoter:q1|buy|1");
     manager
-        .apply_intents([modify_bid(99.25, 6.0)], 120)
+        .apply_intents([amend_bid(99.25, 6.0)], 120)
         .unwrap();
     manager
         .apply_order_event(OrderEvent::Expired {
@@ -714,7 +796,7 @@ fn a_new_order_canceled_before_its_ack_returns_to_pending_submit_if_the_cancel_f
     let mut manager = manager_with_live_bid();
     let child = InternalOrderId::from("Strategy:test|Quoter:q1|buy|2");
     manager
-        .apply_intents([modify_bid(99.25, 6.0)], 120)
+        .apply_intents([amend_bid(99.25, 6.0)], 120)
         .unwrap();
 
     let requests = manager.apply_intents([cancel_bid()], 121).unwrap();
@@ -1222,7 +1304,7 @@ fn bid_fill(
 }
 
 /// A cancel refused because the order already filled takes it off the book
-/// until that fill arrives: it is not cancelled or modified again, and its
+/// until that fill arrives: it is not cancelled or amended again, and its
 /// fills still land. Any other cancel reject leaves it resting.
 #[test]
 fn cancel_rejected_as_already_filled_waits_for_the_fill() {
@@ -1259,7 +1341,7 @@ fn cancel_rejected_as_already_filled_waits_for_the_fill() {
                     instrument: instrument.clone(),
                     internal_order_id: bid.clone(),
                 },
-                modify_bid(99.25, 10.0),
+                amend_bid(99.25, 10.0),
                 OrderIntent::CancelAllForActor {
                     actor_id: quoter.clone(),
                     instrument: instrument.clone(),
@@ -1576,17 +1658,17 @@ fn a_late_cancel_reject_leaves_an_ended_order_alone() {
     }
 }
 
-/// A modify sent as a cancel and a separate submit, of a bid that had just
+/// An amend sent as a cancel and a separate submit, of a bid that had just
 /// filled, is answered with the parent's cancel refused as already filled and
-/// the new order resting. The parent must not rest again, or the next modify
+/// the new order resting. The parent must not rest again, or the next amend
 /// replaces it once more and stacks another bid.
 #[test]
-fn modify_of_an_already_filled_order_moves_on_to_the_new_order() {
+fn amend_of_an_already_filled_order_moves_on_to_the_new_order() {
     let parent = InternalOrderId::from("Strategy:test|Quoter:q1|buy|1");
     let child = InternalOrderId::from("Strategy:test|Quoter:q1|buy|2");
     let mut manager = manager_with_live_bid();
     manager
-        .apply_intents([modify_bid(99.25, 10.0)], 120)
+        .apply_intents([amend_bid(99.25, 10.0)], 120)
         .unwrap();
     manager
         .apply_order_event(cancel_rejected(
@@ -1608,7 +1690,7 @@ fn modify_of_an_already_filled_order_moves_on_to_the_new_order() {
     assert_eq!(status(&manager, &child), OrderStatus::Resting);
 
     let requests = manager
-        .apply_intents([modify_bid(99.0, 10.0)], 140)
+        .apply_intents([amend_bid(99.0, 10.0)], 140)
         .unwrap();
     assert!(matches!(
         &requests[..],
@@ -2339,7 +2421,7 @@ fn apply_intents_rolls_back_replace_when_later_intent_fails() {
     let err = manager
         .apply_intents(
             [
-                OrderIntent::ModifyLimit {
+                OrderIntent::AmendLimit {
                     actor_id: actor.clone(),
                     instrument: instrument.clone(),
                     side: Side::Buy,
@@ -2416,7 +2498,7 @@ fn revert_unsent_requests_unwinds_submit_cancel_and_replace() {
     let requests = manager
         .apply_intents(
             [
-                OrderIntent::ModifyLimit {
+                OrderIntent::AmendLimit {
                     actor_id: actor.clone(),
                     instrument: instrument.clone(),
                     side: Side::Buy,
@@ -2633,7 +2715,7 @@ fn revert_unsent_replace_does_not_revert_parent_if_child_already_advanced() {
 
     let replace = manager
         .apply_intents(
-            [OrderIntent::ModifyLimit {
+            [OrderIntent::AmendLimit {
                 actor_id: actor.clone(),
                 instrument: instrument.clone(),
                 side: Side::Buy,

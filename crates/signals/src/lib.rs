@@ -30,6 +30,7 @@ mod own_orders;
 mod pending;
 mod profile;
 mod signals;
+pub const GUARD_INTERVAL_NS: u64 = 100_000_000;
 
 use context::SignalIndices;
 pub use context::{Dependency, SignalContext, SignalSnapshot, SignalUpdate, SignalValue};
@@ -188,6 +189,7 @@ impl SignalRegistry {
     pub fn with_builtins() -> Self {
         let mut registry = Self::new();
         registry.register("Midpoint", build_midpoint_signal);
+        registry.register("GuardedReference", signals::build_guarded_reference);
         registry.register("Microprice", build_microprice_signal);
         registry.register("PriceForSize", build_price_for_size_signal);
         registry.register("PriceForNotional", build_price_for_notional_signal);

@@ -41,15 +41,15 @@
 //! A replace is one `batchModify` entry: it names the old order by cloid and
 //! gives the new order its own cloid, so the venue cancels the one and rests
 //! the other, the order manager's parent and child. It goes out at once, even
-//! while the old order's own placement or modify is unanswered: the venue
-//! applies it to whichever order holds that cloid when it arrives. A modify
+//! while the old order's own placement or amend is unanswered: the venue
+//! applies it to whichever order holds that cloid when it arrives. An amend
 //! that overtakes the placement it names finds no order and is refused, which
 //! reads as a rollback that leaves the old order to arrive and rest. A new
 //! order the venue refuses after cancelling the old one (`Error placing new
 //! order during modify`, such as a post-only order that would cross) leaves
 //! the old order's cancel to its own update.
 
-mod modify;
+mod amend;
 mod replies;
 mod settle;
 
@@ -82,12 +82,12 @@ const OFF_TICK: &str = "Price must be divisible by tick size";
 /// The start of the venue's reply to an order worth less than its minimum
 /// value (`minTradeNtlRejected`).
 const BELOW_MINIMUM_VALUE: &str = "Order must have minimum value";
-/// The venue's reply to a modify whose old order it does not hold: never
+/// The venue's reply to an amend whose old order it does not hold: never
 /// placed yet, already cancelled, or filled.
-const MODIFY_TARGET_GONE: &str = "Cannot modify canceled or filled order";
-/// The start of the venue's reply to a modify whose old order it cancelled
+const AMEND_TARGET_GONE: &str = "Cannot modify canceled or filled order";
+/// The start of the venue's reply to an amend whose old order it cancelled
 /// but whose new order it refused; the reason follows.
-const MODIFY_PLACEMENT_FAILED: &str = "Error placing new order during modify: ";
+const AMEND_PLACEMENT_FAILED: &str = "Error placing new order during modify: ";
 
 /// Whether the venue refused a request over one of its rate limits, so the
 /// strategy's rate-limit backoff, not a reject policy, handles it:
@@ -149,7 +149,7 @@ struct Order {
     oid: Option<u64>,
     /// The placement has had no reply or update yet.
     placing: bool,
-    /// The placement, or the modify carrying it, has been posted.
+    /// The placement, or the amend carrying it, has been posted.
     placement_sent: bool,
     accepted: bool,
     /// When the post's reply accepted the order, while the accept's venue
@@ -169,21 +169,21 @@ struct Order {
 enum Batch {
     Place(Vec<Cloid>),
     Cancel(Vec<Cloid>),
-    /// Each modify's old and new order.
-    Modify(Vec<(Cloid, Cloid)>),
+    /// Each amend's old and new order.
+    Amend(Vec<(Cloid, Cloid)>),
 }
 
 impl Batch {
     fn len(&self) -> usize {
         match self {
             Self::Place(cloids) | Self::Cancel(cloids) => cloids.len(),
-            Self::Modify(pairs) => pairs.len(),
+            Self::Amend(pairs) => pairs.len(),
         }
     }
 }
 
 /// A signed websocket post, and the strategy's requests it carries, by
-/// order, in the order it sends them: for a modify, the new order.
+/// order, in the order it sends them: for an amend, the new order.
 #[derive(Debug)]
 pub(crate) struct Post {
     pub(crate) text: String,
@@ -197,7 +197,7 @@ pub(crate) enum CancelAction {
     Queued,
     /// A cancel already requested for the order decides the outcome.
     Deferred,
-    /// The order (and any unsent ancestors in a queued modify chain) had not
+    /// The order (and any unsent ancestors in a queued amend chain) had not
     /// been sent yet, so they were removed locally without hitting the wire.
     CancelledLocally(Vec<InternalOrderId>),
     /// Nothing will be sent: the reason for a cancel rejection.
@@ -218,8 +218,8 @@ pub(crate) struct HyperliquidOrders {
     oids: HashMap<u64, Cloid>,
     queued_places: Vec<Cloid>,
     queued_cancels: Vec<Cloid>,
-    /// Each queued modify's old and new order.
-    queued_modifies: Vec<(Cloid, Cloid)>,
+    /// Each queued amend's old and new order.
+    queued_amends: Vec<(Cloid, Cloid)>,
     in_flight: HashMap<u64, Batch>,
     next_post_id: u64,
     /// Trade IDs already counted, so a fill that two streams report (or a
@@ -255,7 +255,7 @@ impl HyperliquidOrders {
             oids: HashMap::new(),
             queued_places: Vec::new(),
             queued_cancels: Vec::new(),
-            queued_modifies: Vec::new(),
+            queued_amends: Vec::new(),
             in_flight: HashMap::new(),
             next_post_id: 1,
             seen_fills: HashSet::new(),
@@ -386,8 +386,8 @@ impl HyperliquidOrders {
         }
     }
 
-    /// Remove an unsent order (from `queued_places` or `queued_modifies`)
-    /// locally. If it was the child of a queued modify, its parent still needs
+    /// Remove an unsent order (from `queued_places` or `queued_amends`)
+    /// locally. If it was the child of a queued amend, its parent still needs
     /// to be cancelled: locally too if unsent, or via `queued_cancels` if
     /// already sent and not yet ending.
     fn cancel_unsent(&mut self, mut target: Cloid) -> Vec<InternalOrderId> {
@@ -400,15 +400,15 @@ impl HyperliquidOrders {
             }
             // An order not yet sent waits in one of the two queues; anywhere
             // else, nothing would ever answer its cancel.
-            let modify = self
-                .queued_modifies
+            let amend = self
+                .queued_amends
                 .iter()
                 .position(|&(_, child)| child == target);
-            debug_assert!(modify.is_some(), "an unsent order is in no queue");
-            let Some(pos) = modify else {
+            debug_assert!(amend.is_some(), "an unsent order is in no queue");
+            let Some(pos) = amend else {
                 return cancelled;
             };
-            let (parent, _) = self.queued_modifies.remove(pos);
+            let (parent, _) = self.queued_amends.remove(pos);
             cancelled.push(self.remove(target).internal_order_id);
             let Some(parent_order) = self.orders.get_mut(&parent) else {
                 return cancelled;
@@ -427,11 +427,11 @@ impl HyperliquidOrders {
 
     /// Whether a flush has anything to send.
     /// Whether a request for `internal_order_id` still waits to be posted:
-    /// its placement, a modify carrying it, or a cancel of it.
+    /// its placement, an amend carrying it, or a cancel of it.
     pub(crate) fn is_queued(&self, internal_order_id: &InternalOrderId) -> bool {
         self.cloids.get(internal_order_id).is_some_and(|cloid| {
             self.queued_places.contains(cloid)
-                || self.queued_modifies.iter().any(|(_, child)| child == cloid)
+                || self.queued_amends.iter().any(|(_, child)| child == cloid)
                 || self.orders[cloid].cancel == CancelState::Queued
         })
     }
@@ -439,11 +439,11 @@ impl HyperliquidOrders {
     pub(crate) fn has_queued(&self) -> bool {
         !self.queued_places.is_empty()
             || !self.queued_cancels.is_empty()
-            || !self.queued_modifies.is_empty()
+            || !self.queued_amends.is_empty()
     }
 
     /// Sign the queued requests into websocket posts: cancels of placements
-    /// already sent, modifies, then placements. Cancels of unsent placements
+    /// already sent, amends, then placements. Cancels of unsent placements
     /// are short-circuited locally before reaching here. Requests past the
     /// in-flight limit wait for replies. An error is fatal: the signer refused
     /// to sign.
@@ -460,7 +460,7 @@ impl HyperliquidOrders {
         if let Some(post) = self.cancel_post(ready, now)? {
             posts.push(post);
         }
-        if let Some(post) = self.modify_post(now)? {
+        if let Some(post) = self.amend_post(now)? {
             posts.push(post);
         }
         for tif in ["Alo", "Gtc", "Ioc"] {
@@ -559,7 +559,7 @@ impl HyperliquidOrders {
         let requests = batch.as_ref().map_or_else(Vec::new, |batch| {
             let cloids: Vec<Cloid> = match batch {
                 Batch::Place(cloids) | Batch::Cancel(cloids) => cloids.clone(),
-                Batch::Modify(pairs) => pairs.iter().map(|(_, child)| *child).collect(),
+                Batch::Amend(pairs) => pairs.iter().map(|(_, child)| *child).collect(),
             };
             cloids
                 .iter()

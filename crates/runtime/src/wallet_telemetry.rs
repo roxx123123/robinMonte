@@ -49,7 +49,7 @@ impl WalletSnapshot {
                 .filter(|value| value.is_finite() && *value >= 0.0)
         };
         self.deposit_value = match self.balances.as_slice() {
-            [collateral, position]
+            [collateral, position, ..]
                 if collateral.kind == "deposited collateral" && position.kind == "position" =>
             {
                 Some(DepositValue {
@@ -106,6 +106,7 @@ impl WalletMonitor {
             VenueConfig::Lighter(v) => v.instrument.clone(),
             VenueConfig::Okx(v) => v.instrument.clone(),
             VenueConfig::Binance(v) => v.instrument.clone(),
+            VenueConfig::Aster(v) => v.instrument.clone(),
             VenueConfig::Bybit(v) => v.instrument.clone(),
             VenueConfig::Coinbase(v) => v.instrument.clone(),
             VenueConfig::Univ3(v) => v.instrument.clone(),
@@ -123,7 +124,7 @@ impl WalletMonitor {
                     }
                     let result = reader.as_ref().map_err(Clone::clone).and_then(|reader| {
                         reader
-                            .read()
+                            .read_telemetry()
                             .and_then(|balances| Ok((balances, reader.native_balance()?)))
                             .map_err(|e| e.to_string())
                     });
@@ -151,7 +152,14 @@ impl WalletMonitor {
                         }
                     }
                     drop(state);
-                    std::thread::sleep(Duration::from_secs(30));
+                    // Align shared workers so their periodic account reads coalesce.
+                    let delay = if matches!(config, VenueConfig::Aster(_)) {
+                        let ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
+                        Duration::from_millis(30_000 - (ms % 30_000) as u64)
+                    } else {
+                        Duration::from_secs(30)
+                    };
+                    std::thread::sleep(delay);
                 }
             })
             .ok()?;
@@ -303,6 +311,11 @@ pub(crate) fn balance_reader(
                 api_secret,
             }
         }
+        VenueConfig::Aster(v) => BalanceSource::Aster {
+            symbol: v.symbol.clone().ok_or("Missing Aster symbol")?,
+            signer: crate::aster::signer(v)?,
+            private_key: monte_venues::strategy_key::from_env_named(config.private_key_env())?,
+        },
         VenueConfig::Bybit(v) => {
             let category = crate::bybit::bybit_category(
                 v.category.ok_or("Missing Bybit category")?,
@@ -343,6 +356,7 @@ pub(crate) fn balance_reader(
             | BalanceSource::Lighter { .. }
             | BalanceSource::Okx { .. }
             | BalanceSource::Binance { .. }
+            | BalanceSource::Aster { .. }
             | BalanceSource::Bybit { .. }
             | BalanceSource::Coinbase { .. }
     ) {

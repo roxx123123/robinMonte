@@ -11,9 +11,9 @@ from urllib.parse import urlparse
 from monte.signal_sampling.historical_dispatch import (
     DEFAULT_CHANNEL,
     parse_timestamp_ns,
-    split_by_utc_day,
+    split_by_project_day,
     split_instrument,
-    utc_date,
+    project_date,
 )
 from monte._subprocess import run_labelled
 from monte.market_data.segment_paths import parse_avro_window
@@ -53,9 +53,9 @@ def partitions_for_range(
     seen: set[str] = set()
     for instrument in instruments:
         exchange, market_instrument = split_instrument(instrument)
-        for shard_start, _ in split_by_utc_day(start_ns, end_ns):
+        for shard_start, _ in split_by_project_day(start_ns, end_ns):
             partition = (
-                f"{exchange}/{market_instrument}/{channel}/{utc_date(shard_start)}"
+                f"{exchange}/{market_instrument}/{channel}/{project_date(shard_start)}"
             )
             if partition not in seen:
                 seen.add(partition)

@@ -73,8 +73,8 @@ pub struct SubmitOrderRequest {
     pub reference_price: Option<f64>,
 }
 
-/// A modify: cancel the parent order and submit a new one in its place. A
-/// venue with a native modify sends both as one request, so either both
+/// An amend: cancel the parent order and submit a new one in its place. A
+/// venue with a native amend sends both as one request, so either both
 /// happen or neither does; other venues send the cancel, then the submit.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReplaceOrderRequest {

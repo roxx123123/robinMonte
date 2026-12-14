@@ -1,5 +1,7 @@
 //! What a venue accepts as an order's size on one instrument.
 
+use monte_core::{InstrumentId, venue_capabilities::venue_capabilities_for_instrument};
+
 /// A venue's size rules for one instrument. The default sets none, which
 /// leaves every size as the actor computed it.
 ///
@@ -30,6 +32,16 @@ fn unit_tolerance(units: f64) -> f64 {
 }
 
 impl OrderSizeRules {
+    /// Apply the venue's reduce-only exemption while retaining its size grid and minimum quantity.
+    pub fn for_reduce_only(mut self, instrument: &InstrumentId) -> Self {
+        if self.min_notional > 0.0
+            && venue_capabilities_for_instrument(instrument).reduce_only_skips_min_notional
+        {
+            self.min_notional = 0.0;
+        }
+        self
+    }
+
     /// `quantity` on the venue's size grid: the grid size it is within
     /// floating-point residue of, else the largest grid size under it. 0 when
     /// that is less than one size unit.

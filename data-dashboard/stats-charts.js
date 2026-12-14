@@ -1,4 +1,4 @@
-// Group UTC hours from the selected range. Missing values remain gaps.
+// Group UTC+8 hours from the selected range. Missing values remain gaps.
 function hourlyChartBuckets(rows, start, end, maxBars = 200) {
   const hourMs = 3600000, startMs = Date.parse(`${start}T00:00:00Z`);
   const hours = Math.round((Date.parse(`${end}T00:00:00Z`) - startMs) / hourMs) + 24;
@@ -55,7 +55,7 @@ function hourlyChartTickStep(hours, bucketHours, maxTicks) {
     ?? Math.ceil(minimum / 24) * 24;
 }
 
-/* Hourly UTC spread charts. Missing buckets remain gaps, not zeroes. */
+/* Hourly UTC+8 spread charts. Missing buckets remain gaps, not zeroes. */
 function renderSpreadCharts(container, rows, start, end, enabled = [true, true, true, true, true, true]) {
   container.replaceChildren();
   if (!rows.length) return;
@@ -95,12 +95,12 @@ function renderSpreadCharts(container, rows, start, end, enabled = [true, true, 
     }
     return `<g class="spread-series"><path d="${path}" fill="none" stroke="${colors[index]}" stroke-width="2"/><g fill="${colors[index]}">${dots}</g></g>`;
   }).join('');
-  card.innerHTML = `<h2>Spreads <span class="source">bps · UTC · ${bucketHours}h periods</span></h2>
+  card.innerHTML = `<h2>Spreads <span class="source">bps · UTC+8 · ${bucketHours}h periods</span></h2>
     <div class="spread-chart-body">
     <div class="spread-toggles" role="group" aria-label="Spread series" style="right: ${right / width * 100}%">
       ${labels.map((label, index) => `<button type="button" aria-pressed="${enabled[index]}" aria-label="${label} spread" style="--series-color:${colors[index]}">${label.slice(1)}</button>`).join('')}
     </div>
-    <div class="chart-scroll"><svg viewBox="0 0 ${width} ${height}" role="img" aria-label="Spreads in basis points, ${bucketHours}-hour periods, UTC">
+    <div class="chart-scroll"><svg viewBox="0 0 ${width} ${height}" role="img" aria-label="Spreads in basis points, ${bucketHours}-hour periods, UTC+8">
       <defs><clipPath id="spread-clip"><rect x="${left}" y="${top}" width="${plotWidth}" height="${plotHeight}"/></clipPath></defs>
       <g fill="var(--muted)" font-size="11"><g class="spread-grid">${renderGrid()}</g>${ticks}</g>
       <g class="spread-series-container" clip-path="url(#spread-clip)">${renderSeries()}</g>
@@ -236,9 +236,9 @@ function renderNotionalPriceChart(container, rows, start, end) {
   }
   const card = document.createElement('div');
   card.className = 'spread-chart';
-  card.innerHTML = `<h2>Notional traded and ${priceLabel.toLowerCase()} <span class="source">UTC · ${bucketHours}h periods</span></h2>
+  card.innerHTML = `<h2>Notional traded and ${priceLabel.toLowerCase()} <span class="source">UTC+8 · ${bucketHours}h periods</span></h2>
     <div class="chart-legend"><span><i style="background:#2563eb;height:10px"></i>Notional traded · left axis</span><span><i style="background:#b45309"></i>${priceLabel} · right axis</span></div>
-    <div class="chart-scroll"><svg viewBox="0 0 ${width} ${height}" role="img" aria-label="Notional traded as bars with ${priceLabel.toLowerCase()} as a line, ${bucketHours}-hour periods, UTC">
+    <div class="chart-scroll"><svg viewBox="0 0 ${width} ${height}" role="img" aria-label="Notional traded as bars with ${priceLabel.toLowerCase()} as a line, ${bucketHours}-hour periods, UTC+8">
       <g fill="var(--muted)" font-size="11"><text x="${left}" y="14">Notional</text><text x="${width - right}" y="14" text-anchor="end">Price</text>${grid}${priceTicks}${ticks}</g>
       <g class="notional-bars" fill="#2563eb" fill-opacity="0.55">${bars}</g>
       <g class="start-price-series"><path d="${path}" fill="none" stroke="#b45309" stroke-width="2"/><g fill="#b45309">${dots}</g></g>

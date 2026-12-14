@@ -292,6 +292,8 @@ class Quoter(Actor):
         bid_valuation: Signal | str | None = None,
         ask_valuation: Signal | str | None = None,
     ) -> None:
+        if price_change_mode == "modify":
+            price_change_mode = "amend"
         if isinstance(num_levels, bool) or not isinstance(num_levels, int) or num_levels < 1:
             raise ValueError("num_levels must be a positive integer")
         if level_spacing is not None and not level_spacing > 0:
@@ -299,8 +301,8 @@ class Quoter(Actor):
         if num_levels > 1:
             if level_spacing is None:
                 raise ValueError("level_spacing is required when num_levels > 1")
-            if price_change_mode == "modify":
-                raise ValueError("price_change_mode modify is not supported when num_levels > 1")
+            if price_change_mode == "amend":
+                raise ValueError("price_change_mode amend is not supported when num_levels > 1")
         _check_iterations("", iterations_widen, iterations_max, prop_skew_entry_widen)
         global_params = _normalize_global_position_params(
             instrument=instrument,

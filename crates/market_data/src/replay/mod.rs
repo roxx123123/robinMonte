@@ -245,6 +245,7 @@ fn format_replay_profile_ns(ns: u128) -> String {
 pub struct HistoricalMarketDataReader {
     market_data_root: PathBuf,
     native_bbo: bool,
+    bbo_instruments: std::collections::BTreeSet<InstrumentId>,
 }
 
 struct InstrumentReplayLoad {
@@ -574,12 +575,19 @@ impl HistoricalMarketDataReader {
         Ok(Self {
             market_data_root,
             native_bbo: false,
+            bbo_instruments: Default::default(),
         })
     }
 
     /// Read the venue's native one-level snapshots from its BBO stream.
     pub fn with_native_bbo(mut self) -> Self {
         self.native_bbo = true;
+        self
+    }
+
+    /// Leave the execution book and its trades on the full events archive.
+    pub fn with_bbo_instrument(mut self, instrument: InstrumentId) -> Self {
+        self.bbo_instruments.insert(instrument);
         self
     }
 
@@ -617,7 +625,8 @@ impl HistoricalMarketDataReader {
             .as_str()
             .split_once('.')
             .ok_or_else(|| anyhow!("instrument must have exchange prefix: {instrument}"))?;
-        if self.native_bbo && !matches!(exchange, "ASTER" | "BINANCE") {
+        let native_bbo = self.native_bbo || self.bbo_instruments.contains(instrument);
+        if native_bbo && !matches!(exchange, "ASTER" | "BINANCE") {
             bail!("native BBO replay is unavailable for {instrument}");
         }
         let mut continuation = continuation;
@@ -693,10 +702,7 @@ impl HistoricalMarketDataReader {
                 #[cfg(feature = "profiling")]
                 profile.as_deref_mut(),
             ),
-            "ASTER" | "BINANCE" => BinanceHistoricalSource {
-                native_bbo: self.native_bbo,
-            }
-            .load_packets(
+            "ASTER" | "BINANCE" => BinanceHistoricalSource { native_bbo }.load_packets(
                 &self.market_data_root,
                 instrument,
                 start_ns,

@@ -52,6 +52,9 @@ impl QueueModel {
             SourceExchange::Hyperliquid => levels(true, HYPERLIQUID_BOOK_LEAD_NS),
             SourceExchange::Coinbase => levels(false, COINBASE_BOOK_LEAD_NS),
             SourceExchange::Gate => levels(false, GATE_BOOK_LEAD_NS),
+            SourceExchange::Aster if instrument.as_str() == "ASTER.LTCUSDTP" => {
+                levels(false, ASTER_BOOK_LEAD_NS)
+            }
             SourceExchange::Bitget
             | SourceExchange::Bybit
             | SourceExchange::Kraken
@@ -88,6 +91,9 @@ const COINBASE_BOOK_LEAD_NS: Timestamp = 100 * NS_PER_MS;
 /// rather than the 380-645 ms perp trade-lag tail so a 20 ms book does not
 /// misclassify genuine cancels as shown trades.
 const GATE_BOOK_LEAD_NS: Timestamp = 200 * NS_PER_MS;
+/// Aster LTC perpetual's aggregate trades followed matched book changes by
+/// up to 164 ms in the December 2026 recording.
+const ASTER_BOOK_LEAD_NS: Timestamp = 200 * NS_PER_MS;
 /// How long a trade on a venue that sends level changes stands in for the
 /// change that will show it. Changes follow their trades within 150 ms on
 /// Bybit, OKX and Lighter, 4 ms on Kraken, and 600 ms on Coinbase. One that never comes was
@@ -105,7 +111,7 @@ pub(super) struct LevelFeed {
     /// a venue whose trades come before the book message that shows them.
     pub(super) book_lead_ns: Timestamp,
     /// Whether a book message showing the other side at or through an order
-    /// of ours leaves it unfilled while a cancel or modify of it is in
+    /// of ours leaves it unfilled while a cancel or amend of it is in
     /// flight. On Lighter, makers moving their quotes onto ours as the book
     /// slides, with no trade printing, are post-only: a post-only order pays
     /// no speed bump there, where any other waits 300 ms on a Standard

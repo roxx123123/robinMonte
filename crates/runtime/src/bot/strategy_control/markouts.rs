@@ -1,3 +1,4 @@
+use super::super::live::archive::FillContext;
 use monte_config::StrategyConfig;
 use monte_core::{InstrumentId, Side, SignalId, Timestamp};
 use monte_execution::OrderEvent;
@@ -48,6 +49,10 @@ fn mark_tolerance_ns(horizon_ns: Timestamp) -> Timestamp {
 /// the tolerance out on, fills the other instruments marked fine.
 #[derive(Clone, Debug)]
 pub(crate) struct FillMarkouts {
+    pub(crate) archive: Option<super::super::live::archive::Sender>,
+    quotes: BTreeMap<monte_core::InternalOrderId, FillContext>,
+    recent: BTreeMap<InstrumentId, RecentMarks>,
+    fill_seq: u64,
     /// Each traded instrument's markout mark; see [`markout_mark`].
     mark_signals: BTreeMap<InstrumentId, SignalId>,
     instruments: BTreeMap<InstrumentId, InstrumentMarkouts>,
@@ -68,6 +73,10 @@ impl Default for FillMarkouts {
         Self {
             mark_signals: BTreeMap::new(),
             instruments: BTreeMap::new(),
+            archive: None,
+            quotes: BTreeMap::new(),
+            recent: BTreeMap::new(),
+            fill_seq: 0,
             next_due_ns: Timestamp::MAX,
         }
     }
@@ -95,6 +104,7 @@ struct MarkoutHorizon {
 /// The instrument is the key its queue hangs off, so it is not repeated here.
 #[derive(Clone, Debug)]
 struct MarkoutFill {
+    seq: u64,
     timestamp_ns: Timestamp,
     /// Positive for a buy, so a mark above the fill price is a gain either way.
     signed_quantity: f64,
@@ -125,6 +135,42 @@ impl FillMarkouts {
         })
     }
 
+    pub(crate) fn observe_quotes(&mut self, records: &[monte_post_trade::ActionRecord]) {
+        if self.archive.is_none() {
+            return;
+        }
+        for record in records {
+            if record.action_type.submit_and_cancel_counts().0 > 0
+                && let Some(id) = &record.internal_order_id
+            {
+                self.quotes.entry(id.clone()).or_default().quote_fv =
+                    record.fair_value_is_valid.then_some(record.fair_value);
+            }
+        }
+    }
+
+    // The engine has already applied the entire poll. Keep the submit through
+    // all partial fills, even when the last event in this batch closed it.
+    pub(crate) fn finish_poll(&mut self, engine: &StrategyEngine, cycles: &[StrategyEngineOrderEventCycle]) {
+        if self.archive.is_none() {
+            return;
+        }
+        for event in cycles.iter().filter_map(|c| c.applied_order_event.as_ref()) {
+            let id = event.internal_order_id();
+            if !engine.order_manager.live_order(id).is_some_and(|order| order.is_open()) {
+                self.quotes.remove(id);
+            }
+        }
+    }
+
+    pub(crate) fn observe_mark(&mut self, engine: &StrategyEngine, instrument: &InstrumentId, source: Timestamp, observed: Timestamp) {
+        if self.archive.is_none() || !self.mark_signals.contains_key(instrument) {
+            return;
+        }
+        let mark = self.markout_mark(engine, instrument);
+        self.recent.entry(instrument.clone()).or_default().push(source, observed, mark);
+    }
+
     /// Take the fill an order event cycle applied, if any, as of `now_ns`: the
     /// wall clock the markouts are timed by, not the venue's fill timestamp.
     pub(crate) fn record_cycle(
@@ -133,8 +179,20 @@ impl FillMarkouts {
         engine: &StrategyEngine,
         now_ns: Timestamp,
     ) {
+        let mut context = FillContext::default();
+        if self.archive.is_some() && let Some(event) = &cycle.applied_order_event {
+            let id = event.internal_order_id();
+            if let OrderEvent::Accepted { timestamp, .. } = event {
+                self.quotes.entry(id.clone()).or_default().accepted_ns.get_or_insert(*timestamp);
+            }
+            context = self.quotes.get(id).copied().unwrap_or_default();
+            let order = engine.order_manager.live_order(id);
+            if let Some(o) = order {
+                self.observe_mark(engine, &o.instrument, now_ns, now_ns);
+            }
+        }
         let Some(OrderEvent::Filled {
-            internal_order_id,
+            timestamp, fill_id, internal_order_id,
             side,
             price,
             quantity,
@@ -148,6 +206,16 @@ impl FillMarkouts {
             // One mark lookup per fill, so the 0s horizon is the mark the fill
             // was applied against rather than one up to a timer tick later.
             let mark = self.markout_mark(engine, &order.instrument);
+            if let Some(history) = &self.archive {
+                let signed = if *side == Side::Buy { *quantity } else { -*quantity };
+                history.fill(self.fill_seq + 1, fill_id, internal_order_id.as_str(), order.instrument.as_str(),
+                    *timestamp, now_ns, signed, *price, *fee_quote,
+                    FillContext {
+                        pre_fill: self.recent.get(&order.instrument)
+                            .and_then(|marks| marks.before((*timestamp).min(now_ns))),
+                        ..context
+                    });
+            }
             self.record_fill(
                 now_ns,
                 order.instrument.clone(),
@@ -176,7 +244,9 @@ impl FillMarkouts {
             Side::Buy => quantity,
             Side::Sell => -quantity,
         };
+        self.fill_seq += 1;
         let fill = MarkoutFill {
+            seq: self.fill_seq,
             timestamp_ns,
             signed_quantity,
             price,
@@ -186,6 +256,7 @@ impl FillMarkouts {
         let (at_fill, later) = instrument.horizons.split_at_mut(1);
         let first_pending = match mark_at_fill {
             Some(mark) => {
+                if let Some(history) = &self.archive { history.mark(fill.seq, 0, timestamp_ns, Some(mark)); }
                 at_fill[0].markout_quote += signed_quantity * (mark - price);
                 at_fill[0].fee_quote += fee_quote;
                 1
@@ -245,6 +316,7 @@ impl FillMarkouts {
                         break;
                     }
                     if now_ns > due_ns.saturating_add(tolerance_ns) {
+                        if let Some(history) = &self.archive { history.mark(fill.seq, *seconds, now_ns, None); }
                         horizon.unmarked_fills += 1;
                         horizon.pending.pop_front();
                         continue;
@@ -252,6 +324,7 @@ impl FillMarkouts {
                     let Some(mark) = *mark.get_or_insert_with(|| markout_mark(instrument)) else {
                         break;
                     };
+                    if let Some(history) = &self.archive { history.mark(fill.seq, *seconds, now_ns, Some(mark)); }
                     horizon.markout_quote += fill.signed_quantity * (mark - fill.price);
                     horizon.fee_quote += fill.fee_quote;
                     horizon.pending.pop_front();
@@ -302,6 +375,42 @@ impl FillMarkouts {
             )
             .collect()
     }
+}
+
+// Preserve invalid samples too. A gap must never revive an earlier valid price.
+#[derive(Clone, Debug, Default)]
+struct RecentMarks(VecDeque<(Timestamp, Timestamp, Option<f64>)>);
+
+impl RecentMarks {
+    fn push(&mut self, source: Timestamp, observed: Timestamp, mark: Option<f64>) {
+        if self.0.len() == 4096 {
+            self.0.pop_front();
+        }
+        self.0.push_back((source, observed, mark));
+    }
+
+    fn before(&self, fill: Timestamp) -> Option<(Timestamp, f64)> {
+        let &(source, observed, mark) = self.0.iter().rev().find(|(_, ts, _)| *ts < fill)?;
+        if source >= fill || fill - observed > 5_000_000_000 {
+            return None;
+        }
+        Some((observed, mark?))
+    }
+}
+
+#[test]
+fn pre_fill_uses_only_already_observed_valid_marks() {
+    let mut marks = RecentMarks::default();
+    marks.push(9, 11, Some(101.0));
+    marks.push(10, 12, Some(99.0));
+    assert_eq!(marks.before(11), None);
+    assert_eq!(marks.before(12), Some((11, 101.0)));
+    assert_eq!(marks.before(13), Some((12, 99.0)));
+    assert_eq!(marks.before(6_000_000_000), None);
+    marks.push(14, 13, Some(100.0));
+    assert_eq!(marks.before(14), None);
+    marks.push(14, 15, None);
+    assert_eq!(marks.before(16), None);
 }
 
 /// A markout mark's value, if valid: an instrument's microprice without our

@@ -121,6 +121,10 @@ impl EventLoopClockConfig {
     pub fn from_signal_configs(signals: &[SignalConfig]) -> Result<Self, EventLoopConfigError> {
         let mut intervals = BTreeSet::new();
         for signal in signals {
+            if signal.signal_type.as_deref() == Some("GuardedReference") {
+                intervals.insert(monte_signals::GUARD_INTERVAL_NS);
+                continue;
+            }
             if signal.signal_type.as_deref() != Some("TimeClock") {
                 continue;
             }

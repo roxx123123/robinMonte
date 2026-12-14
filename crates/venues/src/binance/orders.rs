@@ -2,13 +2,13 @@
 //!
 //! Each order gets a client order ID `monte_<run_hex>_<seq>` (<= 27 ASCII chars,
 //! well within Binance's 36-char limit) before it is sent, so cancels and
-//! modifies can name it before the placement ack arrives and updates from an
+//! amends can name it before the placement ack arrives and updates from an
 //! earlier run are never confused with ours.
 //!
 //! Spot and USD-M perpetuals share the same state machine and differ only in:
 //! - Post-only encoding: Spot uses `type = LIMIT_MAKER` (no `timeInForce`);
 //!   USD-M uses `type = LIMIT`, `timeInForce = GTX`.
-//! - Native modify: Spot sends `order.cancelReplace` (`STOP_ON_FAILURE`, new
+//! - Native amend: Spot sends `order.cancelReplace` (`STOP_ON_FAILURE`, new
 //!   client order ID for the child); USD-M sends `order.modify` (in-place,
 //!   same `orderId` and `clientOrderId` transferred from parent to child).
 //! - Cancel-all: Spot sends `openOrders.cancelAll` on the WebSocket API; USD-M
@@ -68,7 +68,7 @@ pub(crate) struct Order {
     pub(crate) side: Side,
     pub(crate) post_only: bool,
     /// Exchange order's total `origQty` in steps (for USD-M `order.modify`
-    /// children this includes fills already executed before the modify).
+    /// children this includes fills already executed before the amend).
     pub(crate) quantity_steps: u64,
     pub(crate) order_id: Option<u64>,
     pub(crate) placing: bool,
@@ -107,7 +107,7 @@ pub(crate) enum InflightRequest {
     Cancel {
         internal_order_id: InternalOrderId,
     },
-    Modify {
+    Amend {
         parent_id: InternalOrderId,
         child_id: InternalOrderId,
     },
@@ -439,7 +439,7 @@ impl BinanceOrders {
         ))
     }
 
-    /// Build a signed native modify (`order.cancelReplace` on Spot,
+    /// Build a signed native amend (`order.cancelReplace` on Spot,
     /// `order.modify` on USD-M Perp), or return local rejection events.
     pub(crate) fn prepare_replace(
         &mut self,
@@ -556,7 +556,7 @@ impl BinanceOrders {
                     "order.cancelReplace",
                     params,
                     timestamp_ms,
-                    InflightRequest::Modify {
+                    InflightRequest::Amend {
                         parent_id,
                         child_id: child_id.clone(),
                     },
@@ -607,7 +607,7 @@ impl BinanceOrders {
                     "order.modify",
                     params,
                     timestamp_ms,
-                    InflightRequest::Modify {
+                    InflightRequest::Amend {
                         parent_id,
                         child_id: child_id.clone(),
                     },

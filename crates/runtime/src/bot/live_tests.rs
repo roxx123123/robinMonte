@@ -129,10 +129,7 @@ fn venue_events_are_taken_while_the_feed_is_quiet() {
         })
         .collect();
     // No message arrives: this is the pass the loop makes on its poll timeout.
-    assert_eq!(
-        between_messages(&mut runtime, &comms, &mut stats).unwrap(),
-        None
-    );
+    between_messages(&mut runtime, &comms, &mut stats).unwrap();
 
     assert!(
         statuses(&runtime)
@@ -259,7 +256,7 @@ fn a_panic_cancels_resting_orders_and_sweeps_before_the_run_stops() {
     );
 }
 
-/// Even when 6 cancel rejects arrive in a single batch and trigger an
+/// Even when 6 different orders have unresolved cancel rejects and trigger an
 /// immediate stop, the venue's shutdown sweep still runs as a backstop.
 #[test]
 fn immediate_cancel_reject_stop_still_sweeps_venue() {
@@ -267,24 +264,54 @@ fn immediate_cancel_reject_stop_still_sweeps_venue() {
     let mut runtime = quoting_runtime(&venue);
     let comms = strategy_control::StrategyComms::offline("Strategy:test");
     let mut stats = ShadowLiveStats::default();
-    let submitted = acknowledge_submits(&venue, &mut runtime, &comms, &mut stats);
+    acknowledge_submits(&venue, &mut runtime, &comms, &mut stats);
 
-    let event = OrderEvent::CancelRejected {
-        timestamp: now_timestamp_ns(),
-        internal_order_id: submitted[0].clone(),
-        reason: monte_execution::RejectReason::VenueError("rejected".to_owned()),
-        transaction_hash: None,
-    };
-    for _ in 0..6 {
+    for order in 0..6 {
         runtime
             .cancel_reject_policy
-            .record_applied_order_event(&event);
+            .record_applied_order_event(&OrderEvent::CancelRejected {
+                timestamp: now_timestamp_ns(),
+                internal_order_id: InternalOrderId::from(format!("order-{order}")),
+                reason: monte_execution::RejectReason::VenueError("rejected".to_owned()),
+                transaction_hash: None,
+            });
     }
 
     let error = maybe_handle_cancel_reject_policy(&mut runtime, &mut stats).unwrap_err();
     assert!(
         error.to_string().contains("cancel_rejected_limit"),
         "{error}"
+    );
+    assert_eq!(venue.state().sweeps, 1);
+}
+
+#[test]
+fn graceful_cancel_reject_exit_still_reports_failure_for_restart() {
+    let venue = ThreadedVenue::default();
+    let mut runtime = quoting_runtime(&venue);
+    let comms = strategy_control::StrategyComms::offline("Strategy:test");
+    let mut stats = ShadowLiveStats::default();
+    acknowledge_submits(&venue, &mut runtime, &comms, &mut stats);
+    for order in 0..3 {
+        runtime
+            .cancel_reject_policy
+            .record_applied_order_event(&OrderEvent::CancelRejected {
+                timestamp: now_timestamp_ns(),
+                internal_order_id: InternalOrderId::from(format!("order-{order}")),
+                reason: monte_execution::RejectReason::VenueError("rejected".to_owned()),
+                transaction_hash: None,
+            });
+    }
+
+    let error = maybe_handle_cancel_reject_policy(&mut runtime, &mut stats).unwrap_err();
+    assert!(
+        error.to_string().contains("cancel_rejected_threshold orders=3")
+            && error.to_string().contains("open_orders=0"),
+        "{error}"
+    );
+    assert_eq!(
+        runtime.runner.engine.strategy.state.mode,
+        StrategyMode::Stopped
     );
     assert_eq!(venue.state().sweeps, 1);
 }
@@ -814,4 +841,48 @@ fn a_venue_wake_ends_the_wait_for_market_data() {
         assert!(matches!(read, LiveRead::VenueWoke), "{busy_poll}: {read:?}");
         assert!(start.elapsed() < Duration::from_secs(2), "{busy_poll}");
     }
+}
+
+#[test]
+fn archived_partial_and_final_fills_keep_the_original_quote() {
+    let venue = ThreadedVenue::default();
+    let mut runtime = quoting_strategy_runtime(runtime_config_json(), venue.clone(), &[]);
+    let path = std::env::temp_dir().join(format!("fill-context-{}.sqlite", now_timestamp_ns()));
+    let instruments = ["OKX.XAUUSDTP", "BINANCE.XAUTUSDTP", "KURU2.XAUT0USDC"];
+    let history = archive::Archive::open(&path, "test", "session", &instruments, now_timestamp_ns()).unwrap();
+    runtime.fill_markouts.archive = Some(history.sender.clone());
+    for instrument in instruments {
+        let snapshot = monte_engine::BookSnapshot::new(
+            now_timestamp_ns(), instrument,
+            vec![monte_feed::FeedBookLevel::aggregate(2400.0, 1.0)],
+            vec![monte_feed::FeedBookLevel::aggregate(2401.0, 1.0)],
+        );
+        runtime.on_market_data_packet(MarketDataPacket::book_snapshot(snapshot),
+            now_timestamp_ns(), ActionLifecycleTimestamps::default(), None).unwrap();
+    }
+    let id = venue.state().submitted[0].clone();
+    let order = runtime.runner.engine.order_manager.orders()[&id].clone();
+    let accepted = now_timestamp_ns();
+    venue.state().events.push(OrderEvent::Accepted {
+        timestamp: accepted, internal_order_id: id.clone(),
+        venue_order_id: VenueOrderId::from("test-order"), transaction_hash: None,
+    });
+    for i in 1..=2 {
+        venue.state().events.push(OrderEvent::Filled {
+            timestamp: now_timestamp_ns(), internal_order_id: id.clone(), fill_id: i.to_string(),
+            liquidity: monte_execution::FillLiquidity::Passive, side: order.side, price: order.price,
+            quantity: order.remaining_quantity / 2.0, fee_quote: 0.0, transaction_hash: None,
+            left_book: i == 2,
+        });
+    }
+    between_messages(&mut runtime, &strategy_control::StrategyComms::offline("Strategy:test"),
+        &mut ShadowLiveStats::default()).unwrap();
+    drop(history);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let count: i64 = db.query_row("SELECT count(*) FROM fill_context JOIN fills USING(run,seq)
+        WHERE accepted_ns=? AND quote_fv>0 AND pre_mark>0 AND pre_ns<venue_ts",
+        [accepted], |r| r.get(0)).unwrap();
+    assert_eq!(count, 2);
+    drop(db);
+    std::fs::remove_file(path).unwrap();
 }

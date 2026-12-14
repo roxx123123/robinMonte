@@ -8,6 +8,7 @@ pub(crate) fn timestamp_u64(timestamp_ns: i64) -> Result<Timestamp> {
 
 pub(crate) fn format_timestamp(timestamp_ns: Timestamp) -> String {
     DateTime::<Utc>::from_timestamp_nanos(timestamp_ns as i64)
+        .with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap())
         .to_rfc3339_opts(SecondsFormat::Nanos, true)
 }
 

@@ -36,6 +36,7 @@ const ONCHAIN_FEED_SILENCE_LIMIT_NS: u64 = 60_000_000_000 + STALE_FEED_AGE_NS;
 /// clock.
 #[derive(Debug, Default)]
 pub(super) struct FeedSilence {
+    references: BTreeMap<InstrumentId, bbo_guard::Watermark>,
     /// Per-run limits from `max_feed_silence_seconds`, in nanoseconds.
     limits_ns: BTreeMap<InstrumentId, u64>,
     feeds: BTreeMap<InstrumentId, HeardFeed>,
@@ -61,6 +62,11 @@ struct HeardFeed {
 }
 
 impl FeedSilence {
+    pub(super) fn accept_bbo(&mut self, envelope: &ParsedEnvelope, now: u64) -> bool {
+        let Some(w) = self.references.get_mut(&envelope.meta.instrument) else { return true };
+        envelope.packet.as_ref().is_some_and(|packet| w.accept(&envelope.meta, packet.timestamp(), now))
+    }
+
     pub(super) fn from_config(config: &RuntimeConfig) -> Self {
         Self {
             limits_ns: config
@@ -68,6 +74,12 @@ impl FeedSilence {
                 .iter()
                 .map(|(instrument, seconds)| (instrument.clone(), (seconds * 1e9) as u64))
                 .collect(),
+            references: config.strategy.signals.iter().filter_map(|signal| {
+                if signal.signal_type.as_deref() != Some("GuardedReference") { return None; }
+                let key = InstrumentId::from(signal.params.get("reference")?.as_str()?);
+                let limit = (signal.params.get("max_reference_age_ms")?.as_f64()? * 1e6) as u64;
+                Some((key, bbo_guard::Watermark { limit, ..Default::default() }))
+            }).collect(),
             feeds: BTreeMap::new(),
         }
     }

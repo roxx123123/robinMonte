@@ -1,3 +1,4 @@
+use monte_core::strategy_telemetry::{QuoterNotionalSkew, QuoterNotionalTuning};
 use monte_core::{BookLevel, Side};
 
 use crate::{ActorParams, IterationLimits, OrderSizeRules, StrategyMode};
@@ -13,12 +14,42 @@ pub(crate) struct EdgePair {
     pub(crate) sell_edge_bps: f64,
 }
 
-/// One position's contribution to each side's edge, as a proportion of the
-/// baseline edge.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// A position's ordinary skew and additional entry widening.
+#[derive(Clone, Copy, Debug, Default)]
+struct Skew {
+    skew: f64,
+    widen: f64,
+}
+
+impl Skew {
+    fn total(self) -> f64 {
+        self.skew + self.widen
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 struct SkewTerm {
-    buy: f64,
-    sell: f64,
+    buy: Skew,
+    sell: Skew,
+}
+
+pub(crate) struct SkewedEdges {
+    pub(crate) edges: EdgePair,
+    local: SkewTerm,
+    global: Option<SkewTerm>,
+    scale: f64,
+}
+
+impl SkewedEdges {
+    pub(crate) fn adjustments(&self, side: Side) -> [f64; 4] {
+        let on_side = |term: SkewTerm| match side {
+            Side::Buy => term.buy,
+            Side::Sell => term.sell,
+        };
+        let local = on_side(self.local);
+        let global = self.global.map_or_else(Skew::default, on_side);
+        [local.skew, local.widen, global.skew, global.widen].map(|term| term * self.scale)
+    }
 }
 
 /// `|position| / quantity`: how many orders' worth of position is held.
@@ -60,8 +91,14 @@ fn skew_term(
         .widen
         .filter(|widen| reached(iterations, widen.iterations_widen))
         .map_or(0.0, |widen| widen.prop_skew_entry_widen);
-    let entry = prop_skew_entry * prop + widen;
-    let exit = -prop_skew_exit * prop;
+    let entry = Skew {
+        skew: prop_skew_entry * prop,
+        widen,
+    };
+    let exit = Skew {
+        skew: -prop_skew_exit * prop,
+        widen: 0.0,
+    };
 
     if position > 0.0 {
         SkewTerm {
@@ -89,6 +126,14 @@ pub(crate) fn skewed_edges(
     position: f64,
     global_position: Option<f64>,
 ) -> EdgePair {
+    skewed_edge_components(params, position, global_position).edges
+}
+
+pub(crate) fn skewed_edge_components(
+    params: &ActorParams,
+    position: f64,
+    global_position: Option<f64>,
+) -> SkewedEdges {
     let local = skew_term(
         &params.limits,
         params.prop_skew_entry,
@@ -106,11 +151,55 @@ pub(crate) fn skewed_edges(
         )
     });
 
-    EdgePair {
-        buy_edge_bps: params.baseline_edge_bps
-            * (1.0 + local.buy + global.map_or(0.0, |global| global.buy)),
-        sell_edge_bps: params.baseline_edge_bps
-            * (1.0 + local.sell + global.map_or(0.0, |global| global.sell)),
+    SkewedEdges {
+        edges: EdgePair {
+            buy_edge_bps: params.baseline_edge_bps
+                * (1.0 + local.buy.total() + global.map_or(0.0, |global| global.buy.total())),
+            sell_edge_bps: params.baseline_edge_bps
+                * (1.0 + local.sell.total() + global.map_or(0.0, |global| global.sell.total())),
+        },
+        local,
+        global,
+        scale: params.baseline_edge_bps,
+    }
+}
+
+pub(crate) fn notional_skewed_edges(
+    baseline_bps: f64,
+    tuning: &QuoterNotionalTuning,
+    mark: f64,
+    position: f64,
+    global_position: Option<f64>,
+) -> SkewedEdges {
+    let term = |skew: QuoterNotionalSkew, position: f64| {
+        skew_term(
+            &IterationLimits::quoter(
+                skew.full_skew_notional,
+                f64::INFINITY,
+                skew.extra_entry_widen_bps,
+            ),
+            skew.entry_skew_bps,
+            skew.exit_skew_bps,
+            position * mark,
+            1.0,
+        )
+    };
+    let local = term(tuning.local, position);
+    let global = tuning
+        .global
+        .map(|global| term(global.skew, global_position.unwrap_or(0.0)));
+    SkewedEdges {
+        edges: EdgePair {
+            buy_edge_bps: baseline_bps
+                + local.buy.total()
+                + global.map_or(0.0, |global| global.buy.total()),
+            sell_edge_bps: baseline_bps
+                + local.sell.total()
+                + global.map_or(0.0, |global| global.sell.total()),
+        },
+        local,
+        global,
+        scale: 1.0,
     }
 }
 

@@ -1,6 +1,6 @@
 //! Venue outcomes of a replace, as events on the parent and the new order.
 //!
-//! A replace (a modify) cancels the parent order and submits a new one. The
+//! A replace (an amend) cancels the parent order and submits a new one. The
 //! order manager tracks the two orders separately, so a venue that sends the
 //! replace as one native request reports its outcome as one event for each.
 

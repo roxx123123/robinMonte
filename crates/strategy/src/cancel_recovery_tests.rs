@@ -230,8 +230,8 @@ fn fill_or_expiry_clears_recovery_but_partial_fill_does_not() {
     }
 }
 
-fn modify_bid(price: f64) -> OrderIntent {
-    OrderIntent::ModifyLimit {
+fn amend_bid(price: f64) -> OrderIntent {
+    OrderIntent::AmendLimit {
         actor_id: "Quoter:runner".into(),
         instrument: "KURU1.MONUSDC".into(),
         side: Side::Buy,
@@ -240,11 +240,11 @@ fn modify_bid(price: f64) -> OrderIntent {
     }
 }
 
-/// A failed modify rejects the new order and rolls back the old one's cancel.
+/// A failed amend rejects the new order and rolls back the old one's cancel.
 /// The strategy asked to move the old order, not to remove it, so it is left
 /// resting for its actor to decide on, and the side can be quoted again.
 #[test]
-fn failed_modify_leaves_the_old_order_to_its_actor() {
+fn failed_amend_leaves_the_old_order_to_its_actor() {
     let mut engine = engine();
     let requests = engine
         .apply_order_intents(vec![submit(Side::Buy, 99.0)], 1)
@@ -259,7 +259,7 @@ fn failed_modify_leaves_the_old_order_to_its_actor() {
         })
         .unwrap();
     let requests = engine
-        .apply_order_intents(vec![modify_bid(100.0)], 3)
+        .apply_order_intents(vec![amend_bid(100.0)], 3)
         .unwrap();
     let [OrderRequest::Replace(replace)] = requests.as_slice() else {
         panic!("expected a replace, got {requests:?}");
@@ -279,18 +279,18 @@ fn failed_modify_leaves_the_old_order_to_its_actor() {
         monte_execution::OrderStatus::Resting
     );
     let requests = engine
-        .apply_order_intents(vec![modify_bid(101.0)], 5)
+        .apply_order_intents(vec![amend_bid(101.0)], 5)
         .unwrap();
     assert!(
         matches!(requests.as_slice(), [OrderRequest::Replace(replace)] if replace.cancel.internal_order_id == parent)
     );
 }
 
-/// The new order of a failed modify stays in the order manager for good, so it
-/// must not shield the old order from recovery once the modify is done: a
+/// The new order of a failed amend stays in the order manager for good, so it
+/// must not shield the old order from recovery once the amend is done: a
 /// later rollback of a standalone cancel still gets its own retry.
 #[test]
-fn a_rollback_after_a_failed_modify_still_recovers_the_old_order() {
+fn a_rollback_after_a_failed_amend_still_recovers_the_old_order() {
     let mut engine = engine();
     let requests = engine
         .apply_order_intents(vec![submit(Side::Buy, 99.0)], 1)
@@ -305,7 +305,7 @@ fn a_rollback_after_a_failed_modify_still_recovers_the_old_order() {
         })
         .unwrap();
     let requests = engine
-        .apply_order_intents(vec![modify_bid(100.0)], 3)
+        .apply_order_intents(vec![amend_bid(100.0)], 3)
         .unwrap();
     let [OrderRequest::Replace(replace)] = requests.as_slice() else {
         panic!("expected a replace, got {requests:?}");

@@ -68,17 +68,17 @@ pub enum ActionType {
     Submit,
     Cancel,
     IocSubmit,
-    Modify,
+    Amend,
 }
 
 impl ActionType {
     /// Returns `(submits, cancels)` represented by this action.
-    /// A modify cancels its parent and submits a new order.
+    /// An amend cancels its parent and submits a new order.
     pub const fn submit_and_cancel_counts(self) -> (usize, usize) {
         match self {
             Self::Submit | Self::IocSubmit => (1, 0),
             Self::Cancel => (0, 1),
-            Self::Modify => (1, 1),
+            Self::Amend => (1, 1),
         }
     }
 }
@@ -234,7 +234,7 @@ pub struct ActionRecord {
     pub trigger_type: ActionTriggerType,
     pub internal_order_id: Option<InternalOrderId>,
     pub venue_order_id: Option<VenueOrderId>,
-    /// For a modify, the order it replaces; `internal_order_id` is the new order
+    /// For an amend, the order it replaces; `internal_order_id` is the new order
     /// and `venue_order_id` the parent's.
     #[serde(default)]
     pub parent_internal_order_id: Option<InternalOrderId>,
@@ -347,7 +347,7 @@ impl ActionRecord {
                 actor_id: request.submit.actor_id.clone(),
                 actor_type: context.actor_type,
                 strategy_mode: context.strategy_mode,
-                action_type: ActionType::Modify,
+                action_type: ActionType::Amend,
                 trigger_type,
                 internal_order_id: Some(request.submit.internal_order_id.clone()),
                 venue_order_id: request.cancel.venue_order_id.clone(),
@@ -587,7 +587,7 @@ mod tests {
         assert_eq!(ActionType::Submit.submit_and_cancel_counts(), (1, 0));
         assert_eq!(ActionType::IocSubmit.submit_and_cancel_counts(), (1, 0));
         assert_eq!(ActionType::Cancel.submit_and_cancel_counts(), (0, 1));
-        assert_eq!(ActionType::Modify.submit_and_cancel_counts(), (1, 1));
+        assert_eq!(ActionType::Amend.submit_and_cancel_counts(), (1, 1));
     }
 
     #[test]
@@ -679,7 +679,7 @@ mod tests {
     }
 
     #[test]
-    fn modify_action_record_names_the_new_order_and_its_parent() {
+    fn amend_action_record_names_the_new_order_and_its_parent() {
         let live_order = live_order(Side::Buy, 900.0);
         let child = InternalOrderId::from("Strategy:s|Quoter:q|buy|2");
         let request = OrderRequest::Replace(monte_execution::ReplaceOrderRequest {
@@ -712,7 +712,7 @@ mod tests {
             Some(&live_order),
         );
 
-        assert_eq!(record.action_type, ActionType::Modify);
+        assert_eq!(record.action_type, ActionType::Amend);
         assert_eq!(record.trigger_type, ActionTriggerType::MarketData);
         assert_eq!(record.internal_order_id, Some(child));
         assert_eq!(

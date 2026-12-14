@@ -182,6 +182,9 @@ impl CategoryApp {
                 let sequence_number = market.publish(&event);
                 diff_book.last_book_received_ns = Some(event.received_timestamp_ns);
                 apply_changes(&mut diff_book.book, &event);
+                if let Some(merged) = &mut market.bbo_depth {
+                    merged.depth(&diff_book.book, event.source_sequence, event.timestamp_ns, received_timestamp_ns);
+                }
                 market.archive(event, sequence_number)?;
                 false
             }
@@ -194,6 +197,9 @@ impl CategoryApp {
                     category.as_str()
                 );
                 diff_book.book.clear();
+                if let Some(merged) = &mut market.bbo_depth {
+                    merged.depth(&diff_book.book, None, timestamp_ns, received_timestamp_ns);
+                }
                 diff_book.next_image_ns = None;
                 diff_book.last_book_received_ns = None;
                 market.append_event(snapshot_event(
@@ -280,6 +286,9 @@ impl CategoryApp {
             let sequence_number = market.publish(&event);
             apply_changes(&mut diff_book.book, &event);
             market.archive(event, sequence_number)?;
+        }
+        if let Some(merged) = &mut market.bbo_depth {
+            merged.depth(&diff_book.book, diff_book.sync.last_update_id(), accepted_ns, accepted_ns);
         }
         diff_book.last_book_received_ns = Some(accepted_ns);
         diff_book.next_image_ns = Some(next_image_ns(accepted_ns));

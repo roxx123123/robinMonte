@@ -102,6 +102,7 @@ fn recorded(market_data_root: &Path, instrument: &str) -> Result<Option<Recorded
         "OKX" => ("okx/spot/events", okx_rules),
         "BINANCE" if monte_core::is_perp_symbol(symbol) => ("binance/usdm/events", binance_rules),
         "BINANCE" => ("binance/spot/events", binance_rules),
+        "ASTER" if monte_core::is_perp_symbol(symbol) => ("aster/usdm/events", binance_rules),
         "BITGET" if monte_core::is_perp_symbol(symbol) => ("bitget/perp/events", bitget_rules),
         "BITGET" => ("bitget/spot/events", bitget_rules),
         "BYBIT" if monte_core::is_perp_symbol(symbol) => ("bybit/linear/events", bybit_rules),

@@ -16,6 +16,7 @@ use monte_strategy::{
 };
 use monte_venues::kuru::{KuruExecutionLimits, KuruMarket};
 pub mod binance;
+mod aster;
 pub mod bot;
 pub mod bybit;
 pub mod coinbase;
@@ -414,6 +415,7 @@ fn cancel_identifier_for_venue(venue: &VenueConfig) -> CancelOrderIdentifier {
         VenueConfig::Lighter(_) => SourceExchange::Lighter,
         VenueConfig::Okx(_) => SourceExchange::Okx,
         VenueConfig::Binance(_) => SourceExchange::Binance,
+        VenueConfig::Aster(_) => SourceExchange::Aster,
         VenueConfig::Bybit(_) => SourceExchange::Bybit,
         VenueConfig::Coinbase(_) => SourceExchange::Coinbase,
         VenueConfig::Univ3(_) => SourceExchange::Univ3,

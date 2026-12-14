@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime
+from monte.project_time import PROJECT_TIMEZONE
 import json
 import os
 import subprocess
@@ -594,7 +595,7 @@ def _sampling_metadata(
     return {
         "version": SAMPLING_METADATA_VERSION,
         "sampling_id": sampling_id,
-        "created_at": datetime.now(timezone.utc).isoformat(),
+        "created_at": datetime.now(PROJECT_TIMEZONE).isoformat(),
         "output_path": str(output_path),
         "hashes": {
             "spec": canonical_json_digest(json.loads(spec_json)),

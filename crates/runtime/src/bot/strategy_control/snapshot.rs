@@ -1,6 +1,6 @@
 use monte_core::Timestamp;
 pub(crate) use monte_core::strategy_telemetry::{
-    StrategyFeedSnapshot, StrategyOrderSnapshot, StrategyPositionSnapshot,
+    QuoterControlsSnapshot, StrategyFeedSnapshot, StrategyOrderSnapshot, StrategyPositionSnapshot,
 };
 use monte_execution::{LiveOrder, OrderStatus};
 use monte_signals::{SignalSnapshot, SignalValue};
@@ -95,6 +95,8 @@ pub(crate) struct StrategyActorSnapshot {
     pub(crate) fair_value: Option<JsonValue>,
     pub(crate) fair_value_number: Option<f64>,
     pub(crate) fair_value_is_valid: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) quote_controls: Option<QuoterControlsSnapshot>,
 }
 
 pub(crate) fn build_status_snapshot(
@@ -214,6 +216,7 @@ fn actor_snapshots(engine: &StrategyEngine) -> Vec<StrategyActorSnapshot> {
                     .as_ref()
                     .and_then(|snapshot| snapshot.value.as_f64()),
                 fair_value_is_valid: snapshot.is_some_and(|snapshot| snapshot.is_valid),
+                quote_controls: engine.strategy.quoter_controls(slot),
             }
         })
         .collect()
@@ -244,6 +247,7 @@ fn order_snapshot(order: &LiveOrder) -> StrategyOrderSnapshot {
         status: order_status_text(order.status).to_owned(),
         created_timestamp: order.created_timestamp,
         updated_timestamp: order.updated_timestamp,
+        quote_breakdown: order.quote_breakdown.clone(),
     }
 }
 

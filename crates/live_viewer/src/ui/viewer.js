@@ -1,8 +1,11 @@
 const URL_PARAM_LEVELS = "levels";
 // The server shows this tag only when --read-only / LIVE_VIEWER_READ_ONLY is active.
 const viewerReadOnly = document.querySelector(".read-only-tag")?.hidden === false;
+const tradeMode = document.getElementById("trade-mode");
 // Present only on loopback launches with an auto-generated per-launch token.
 const viewerControlToken = document.querySelector('meta[name="live-viewer-control-token"]')?.content || "";
+const restartableStrategies = new Set(
+  document.querySelector('meta[name="live-viewer-restart-strategies"]')?.content.split(",") || []);
 const URL_PARAM_MARKETS = "markets";
 const URL_PARAM_STRATEGIES = "strategies";
 const URL_PARAM_LOG = "log";
@@ -12,6 +15,7 @@ const URL_PARAM_VIEW = "view";
 const URL_PARAM_WINDOW = "window";
 const URL_PARAM_EXPANDED = "expanded";
 const URL_PARAM_ORDERS = "orders";
+const initialLayoutParams = new URLSearchParams(window.location.search);
 const MARKET_WINDOWS = { "1m": 60000, "5m": 300000, "15m": 900000, "30m": 1800000 };
 const marketChartHistory = new window.MarketChartHistory();
 const expandedLadders = new Set(initialListParam(URL_PARAM_EXPANDED));
@@ -26,6 +30,18 @@ const LADDER_DENSITIES = [
   { rowPx: 9, fontPx: 8 },
 ];
 const manualLadderDensity = new Map(); // canonicalInstrument -> index in LADDER_DENSITIES
+for (const entry of initialLayoutParams.getAll("density")) {
+  const [instrument, step] = entry.split(":");
+  if (instrument && /^[0-9]$/.test(step) && Number(step) < LADDER_DENSITIES.length) {
+    manualLadderDensity.set(canonicalInstrument(instrument), Number(step));
+  }
+}
+const PRICE_CHART_SIZES = ["small", "medium", "large"];
+const priceChartSizes = new Map();
+for (const value of initialLayoutParams.getAll("price-size")) {
+  const [instrument, size] = value.split(":");
+  if (instrument && PRICE_CHART_SIZES.includes(size)) priceChartSizes.set(canonicalInstrument(instrument), size);
+}
 const initialViewParam = new URLSearchParams(window.location.search).get(URL_PARAM_VIEW);
 let marketView = (initialViewParam === "grid" || initialViewParam === "both") ? initialViewParam : "ladders";
 let marketWindowMs = MARKET_WINDOWS[new URLSearchParams(window.location.search).get(URL_PARAM_WINDOW)] || 300000;
@@ -44,20 +60,48 @@ const feeds = new Map();
 const strategies = new Map();
 // Unread errors received by this page; opening a log acknowledges them.
 const strategyErrorCounts = new Map();
-// A cancel or modify refused because the order had already filled is logged
+// A cancel or amend refused because the order had already filled is logged
 // as an error but not counted: a quoting strategy races its own fills all the
 // time. The bot names the reason (`RejectReason::code`); a replace whose
 // parent had already left the book is one where the fill won.
-const FILL_RACE_KINDS = new Set(["cancel_reject", "modify_reject"]);
+const FILL_RACE_KINDS = new Set(["cancel_reject", "amend_reject"]);
 const FILL_RACE_REASONS = new Set(["order_already_filled", "replaced_order_gone"]);
+
+const unresolvedUnread = new Map();
 
 function countsAsError(line) {
   if (line.level !== "error") return false;
   return !(FILL_RACE_KINDS.has(line.kind) && FILL_RACE_REASONS.has(line.reject_reason));
 }
 const strategyControlDrafts = new Map();
-const strategyControlBusy = new Set();
-const strategyDetailsOpen = new Map();
+const QUOTE_CONTROL_FIELDS = [
+  ["order_notional_limit", "Order cap (USDT)", "每笔报价的目标名义金额，以 USDT 计。实际数量按报价和可用仓位向下取整。"],
+  ["half_spread_bps", "Half-spread (bps)", "买价和卖价各自偏离参考价的基准幅度。1 bps 等于 0.01%，数值越大，报价越宽。"],
+  ["fair_mid_offset_bps", "Fair mid offset (bps)", "报价中心相对参考中间价的偏移。正数将买卖价一起上移，负数一起下移，0 表示跟随原价。1 bps 等于 0.01%。点击 Apply quotes 生效。"],
+  ["max_position_notional", "Position cap (USDT)", "允许持有的最大净多仓或净空仓，按未加偏移的实时 fair mid 折算为 USDT。超过上限时撤掉同方向报价，仍可减仓。"],
+];
+const QUOTE_TUNING_FIELDS = [
+  ["tuning.local.full_skew_notional", "Full skew position (USDT)", "按未加偏移的实时 fair mid 计算仓位名义金额，达到此值时偏斜拉满。"],
+  ["tuning.local.entry_skew_bps", "Entry skew (bps)", "仓位偏斜拉满时，加仓侧报价额外拉远的基点数。"],
+  ["tuning.local.exit_skew_bps", "Exit skew (bps)", "仓位偏斜拉满时，减仓侧报价额外靠近的基点数。"],
+  ["tuning.local.extra_entry_widen_bps", "Extra entry widening (bps)", "到达满幅偏斜仓位时，加仓侧立即额外拉远的基点数。"],
+  ["tuning.reprice_outward_bps", "Reprice outward (bps)", "旧单比目标报价更靠内时，超过此基点数才向外改价。"],
+  ["tuning.reprice_inward_bps", "Reprice inward (bps)", "旧单比目标报价更靠外时，超过此基点数才向内改价。"],
+];
+const GLOBAL_QUOTE_TUNING_FIELDS = [
+  ["tuning.global.skew.full_skew_notional", "Global full skew (USDT)", "全局仓位折算到当前报价品种后，达到此名义金额时全局偏斜拉满。"],
+  ["tuning.global.skew.entry_skew_bps", "Global entry skew (bps)", "全局偏斜拉满时，增加全局仓位一侧拉远的基点数。"],
+  ["tuning.global.skew.exit_skew_bps", "Global exit skew (bps)", "全局偏斜拉满时，减少全局仓位一侧靠近的基点数。"],
+  ["tuning.global.skew.extra_entry_widen_bps", "Extra global entry widening (bps)", "到达全局满幅偏斜仓位时，加仓侧立即额外拉远的基点数。"],
+  ["tuning.global.max_position_notional", "Global position cap (USDT)", "全局仓位折算到当前报价品种后，允许的最大名义金额。"],
+];
+const STRATEGY_MODE_ACTIONS = [
+  ["start", "Normal", "Start", "Resume normal quoting"],
+  ["safe-stop", "ReducePosition", "Safe stop", "Only reduce positions, then stop when flat"],
+  ["force-stop", "Stopped", "Force stop", "Cancel strategy orders immediately and keep existing positions"],
+];
+const strategyControlFeedback = new Map();
+const strategyDetailsOpen = new Set(initialLayoutParams.getAll("details").filter(Boolean));
 const ladders = new Set(initialMarkets());
 let ladderDrag = null;
 let laddersPointerDown = false;
@@ -75,6 +119,7 @@ let renderedInstrumentKey = "";
 let emptyLaddersRendered = false;
 let strategyPanelRenderDeferred = false;
 let strategyPanelInteractionUntil = 0;
+let hoverDetail = null;
 let logStrategyId = initialStrategyId(URL_PARAM_LOG);
 let logLines = [];
 let logRequestToken = 0;
@@ -87,10 +132,10 @@ let chartLatest = null;
 let chartRequestToken = 0;
 let chartRenderTimer = null;
 let chartHover = null;
-let strategySort = initialStrategySort();
+let strategySort = initialSort(URL_PARAM_SORT);
 // Actor tables open and close with their Risk rows, so their order is not kept
 // in the URL.
-let actorSort = { key: "", descending: false };
+let actorSort = initialSort("actor-sort");
 
 const els = {
   instrumentPicker: document.getElementById("instrument-picker"),
@@ -100,6 +145,7 @@ const els = {
   options: document.getElementById("instrument-options"),
   levelsInput: document.getElementById("levels-input"),
   strategyPanel: document.getElementById("strategy-panel"),
+  hoverDetail: document.getElementById("hover-detail"),
   strategyGridHead: document.getElementById("strategy-grid-head"),
   strategyCount: document.getElementById("strategy-count"),
   strategiesPanel: document.getElementById("strategies-panel"),
@@ -123,6 +169,53 @@ const marketFilters = els.available ? new window.MarketFilters(els.available) : 
 const strategyFilters = new window.StrategyFilters(document.getElementById("strategy-filters"),
   () => renderStrategyPanel({ force: true }));
 
+const allControls = document.getElementById("all-strategy-controls");
+const allResult = document.getElementById("all-strategy-result");
+let allControlsPending = false;
+allControls.innerHTML = STRATEGY_MODE_ACTIONS.map(([action, , label, description]) =>
+  `<button type="button" data-all-action="${action}" title="${description} · All strategies, including filtered rows" disabled>${label} all</button>`
+).join(" ");
+
+function needsModeChange(strategy, target) {
+  const current = settableMode(strategy.mode);
+  return current !== target && !(target === "ReducePosition" && current === "Stopped");
+}
+
+function updateAllControls() {
+  for (const [action, target] of STRATEGY_MODE_ACTIONS) {
+    allControls.querySelector(`[data-all-action="${action}"]`).disabled = viewerReadOnly || allControlsPending
+      || !Array.from(strategies.values()).some(s => needsModeChange(s, target)
+        && strategyControlFeedback.get(s.strategy_id)?.state !== "pending");
+  }
+}
+
+allControls.addEventListener("click", async event => {
+  const button = event.target.closest("button[data-all-action]");
+  if (!button || button.disabled || viewerReadOnly || allControlsPending) return;
+  const [action, target, label] = STRATEGY_MODE_ACTIONS.find(([name]) => name === button.dataset.allAction);
+  const targets = Array.from(strategies.values()).filter(strategy => needsModeChange(strategy, target));
+  const available = targets.filter(s => strategyControlFeedback.get(s.strategy_id)?.state !== "pending");
+  const busy = targets.filter(s => !available.includes(s)).map(s => strategyDisplayName(s.strategy_id));
+  allControlsPending = true;
+  updateAllControls();
+  allResult.textContent = `${label} all · Sending to ${available.length}…`;
+  try {
+    const results = await Promise.allSettled(available.map(s =>
+      sendStrategyControl(s.strategy_id, { action, label }, { command: "set_mode", mode: target })));
+    const summary = [];
+    let accepted = 0;
+    results.forEach((result, index) => {
+      if (result.status === "fulfilled" && result.value === "success") accepted++;
+      else summary.push(`${strategyDisplayName(available[index].strategy_id)} · ${result.value === "error" ? "Rejected" : "Unconfirmed"}`);
+    });
+    if (busy.length) summary.push(`Busy (skipped): ${busy.join(", ")}`);
+    allResult.textContent = [`${label} all · ${accepted}/${available.length} accepted`, ...summary].join(" · ");
+  } finally {
+    allControlsPending = false;
+    updateAllControls();
+  }
+});
+
 function applyTheme(theme) {
   document.documentElement.dataset.theme = theme;
   const label = `Switch to ${theme === "dark" ? "light" : "dark"} mode`;
@@ -138,10 +231,11 @@ els.themeToggle.addEventListener("click", () => {
 applyTheme(document.documentElement.dataset.theme === "light" ? "light" : "dark");
 
 window.setInterval(() => {
+  renderAccountAssets();
   if (strategies.size > 0 && els.strategiesPanel.open) {
     renderStrategyPanel();
   }
-  if ([...strategies.values()].some(strategy => strategy.recently_filled_orders?.length) || hasFadingTrades()) renderLadders();
+  if ([...strategies.values()].some(strategy => strategy.recently_filled_orders?.length) || hasFadingTrades()) requestLadderPaint();
 }, 1000);
 
 els.strategiesPanel.open = new URLSearchParams(window.location.search).get(URL_PARAM_STRATEGIES) !== "collapsed";
@@ -151,6 +245,7 @@ function updateStrategiesTooltip() {
 }
 updateStrategiesTooltip();
 const marketsPanel = document.getElementById("markets-panel");
+marketsPanel.open = initialLayoutParams.get("ladders") !== "collapsed";
 for (const panel of [els.strategiesPanel, marketsPanel]) {
   panel.querySelector("summary").addEventListener("mousedown", event => {
     // Repeated toggles should not select words or paragraphs; dragging still can.
@@ -170,6 +265,7 @@ els.strategiesPanel.addEventListener("toggle", () => {
 const strategyDivider = document.getElementById("strategy-divider");
 const strategyGridScroll = document.getElementById("strategy-grid-scroll");
 let strategyResize = null;
+let preferredStrategyHeight = Math.max(0, parseInt(initialLayoutParams.get("strategy-height"), 10) || 0);
 
 function strategyHeightLimit() {
   return Math.max(80, window.innerHeight - 180);
@@ -179,7 +275,10 @@ function setStrategyHeight(height) {
   const bounded = Math.round(Math.max(80, Math.min(strategyHeightLimit(), height)));
   els.strategiesPanel.style.setProperty("--strategy-table-height", `${bounded}px`);
   updateStrategyDivider();
+  return bounded;
 }
+
+if (preferredStrategyHeight) setStrategyHeight(preferredStrategyHeight);
 
 function updateStrategyDivider() {
   strategyDivider.setAttribute("aria-valuemin", "80");
@@ -197,7 +296,7 @@ strategyDivider.addEventListener("pointerdown", event => {
 });
 strategyDivider.addEventListener("pointermove", event => {
   if (strategyResize?.pointerId !== event.pointerId) return;
-  setStrategyHeight(strategyResize.height + event.clientY - strategyResize.y);
+  preferredStrategyHeight = setStrategyHeight(strategyResize.height + event.clientY - strategyResize.y);
 });
 function finishStrategyResize(event) {
   if (strategyResize?.pointerId !== event.pointerId) return;
@@ -209,6 +308,7 @@ strategyDivider.addEventListener("pointerup", finishStrategyResize);
 strategyDivider.addEventListener("pointercancel", finishStrategyResize);
 strategyDivider.addEventListener("lostpointercapture", finishStrategyResize);
 strategyDivider.addEventListener("dblclick", () => {
+  preferredStrategyHeight = 0;
   els.strategiesPanel.style.removeProperty("--strategy-table-height");
   updateStrategyDivider();
 });
@@ -216,16 +316,18 @@ strategyDivider.addEventListener("keydown", event => {
   if (!["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) return;
   event.preventDefault();
   const height = strategyGridScroll.getBoundingClientRect().height;
-  setStrategyHeight(event.key === "Home" ? 80 : event.key === "End" ? strategyHeightLimit()
-    : height + (event.key === "ArrowDown" ? 20 : -20));
+  preferredStrategyHeight = setStrategyHeight(
+    event.key === "Home" ? 80 : event.key === "End" ? strategyHeightLimit()
+      : height + (event.key === "ArrowDown" ? 20 : -20));
 });
 new ResizeObserver(updateStrategyDivider).observe(strategyGridScroll);
 window.addEventListener("resize", () => {
-  if (els.strategiesPanel.style.getPropertyValue("--strategy-table-height")) {
-    setStrategyHeight(parseFloat(els.strategiesPanel.style.getPropertyValue("--strategy-table-height")));
+  if (preferredStrategyHeight) {
+    setStrategyHeight(preferredStrategyHeight);
   } else updateStrategyDivider();
 });
 
+els.logErrorsOnly.checked = initialLayoutParams.get("log-errors") === "1";
 els.logErrorsOnly.addEventListener("change", () => renderLog());
 els.logFollow.addEventListener("change", () => {
   if (els.logFollow.checked) scrollLogToEnd();
@@ -236,6 +338,16 @@ function updatePanelVisibility() {
   els.logViewer.hidden = !logStrategyId;
   els.chartViewer.hidden = !chartStrategyId;
 }
+
+const bookRefresh = document.getElementById("book-refresh");
+const savedRefresh = new URLSearchParams(location.search).get("book-refresh");
+if ([...bookRefresh.options].some(option => option.value === savedRefresh)) bookRefresh.value = savedRefresh;
+let bookRefreshTimer = null;
+let lastLadderPaint = -Infinity;
+bookRefresh.addEventListener("change", () => {
+  syncUrlParams();
+  renderLadders();
+});
 
 els.levelsInput.value = String(maxLevels);
 
@@ -369,22 +481,22 @@ if (els.available) {
   });
 }
 
+for (const container of [els.strategyPanel, els.ladders]) {
+  container.addEventListener("pointermove", event => {
+    hoverDetail = event.target.closest("[data-hover-detail]")
+      ? { container, x: event.clientX, y: event.clientY } : null;
+    updateHoverDetail();
+  });
+  container.addEventListener("pointerleave", () => {
+    hoverDetail = null;
+    updateHoverDetail();
+  });
+}
+
 els.strategyPanel.addEventListener("input", event => {
   const control = event.target.closest("[data-strategy-control]");
   if (!control) return;
   updateStrategyDraftField(control.dataset.strategyId, control.dataset.strategyControl, event.target.value);
-});
-
-els.strategyPanel.addEventListener("change", event => {
-  const control = event.target.closest("[data-strategy-control]");
-  if (!control) return;
-  const strategyId = control.dataset.strategyId;
-  const field = control.dataset.strategyControl;
-  updateStrategyDraftField(strategyId, field, event.target.value);
-  if (field === "mode") {
-    markStrategyPanelInteraction();
-    sendStrategyControl(strategyId, { command: "set_mode", mode: event.target.value });
-  }
 });
 
 els.strategyPanel.addEventListener("pointerdown", event => {
@@ -405,6 +517,7 @@ els.strategyPanel.addEventListener("click", event => {
   const sortButton = event.target.closest("button[data-actor-sort]");
   if (sortButton) {
     actorSort = nextSort(actorSort, sortButton.dataset.actorSort);
+    syncUrlParams();
     renderStrategyPanel({ force: true });
     return;
   }
@@ -425,20 +538,39 @@ els.strategyPanel.addEventListener("click", event => {
     return;
   }
   if (action === "details") {
-    strategyDetailsOpen.set(strategyId, !strategyDetailsOpen.get(strategyId));
+    if (!strategyDetailsOpen.delete(strategyId)) strategyDetailsOpen.add(strategyId);
+    syncUrlParams();
     renderStrategyPanel({ force: true });
     return;
   }
   markStrategyPanelInteraction();
+  const control = { action, actorId: button.dataset.actorId, label: button.textContent.trim() };
+  const modeAction = STRATEGY_MODE_ACTIONS.find(([name]) => name === action);
+  if (modeAction) {
+    sendStrategyControl(strategyId, control, { command: "set_mode", mode: modeAction[1] });
+    return;
+  }
+  if (action === "restart-process") {
+    sendStrategyControl(strategyId, control, { command: "restart_process" });
+    return;
+  }
   const draft = draftForStrategy(strategyId);
   if (action === "set-drawdown") {
-    sendStrategyControl(strategyId, {
+    sendStrategyControl(strategyId, control, {
       command: "set_drawdown_params",
       drawdown_reduce: Number(draft.drawdown_reduce),
       drawdown_shutdown: Number(draft.drawdown_shutdown),
     });
   } else if (action === "reset-hwm") {
-    sendStrategyControl(strategyId, { command: "reset_high_water_mark" });
+    sendStrategyControl(strategyId, control, { command: "reset_high_water_mark" });
+  } else if (action === "set-quote-settings") {
+    const actor = strategies.get(strategyId)?.actors?.find(actor => actor.actor_id === button.dataset.actorId);
+    if (!actor?.quote_controls) return;
+    try {
+      sendStrategyControl(strategyId, control, quoteControlPayload(actor, draft));
+    } catch (error) {
+      setStrategyControlFeedback(strategyId, control, "error", error.message);
+    }
   }
 });
 
@@ -516,6 +648,15 @@ window.addEventListener("pointercancel", () => {
 });
 
 els.ladders.addEventListener("click", event => {
+  const sizeButton = event.target.closest("button[data-price-size]");
+  if (sizeButton) {
+    laddersPointerDown = false;
+    const instrument = canonicalInstrument(sizeButton.dataset.instrument);
+    priceChartSizes.set(instrument, sizeButton.dataset.priceSize);
+    syncUrlParams();
+    renderLadders();
+    return;
+  }
   const zoomBtn = event.target.closest("button[data-ladder-zoom]");
   if (zoomBtn) {
     event.preventDefault();
@@ -523,7 +664,7 @@ els.ladders.addEventListener("click", event => {
     laddersPointerDown = false;
     const inst = canonicalInstrument(zoomBtn.dataset.instrument);
     const delta = Number(zoomBtn.dataset.ladderZoom);
-    const cur = ladderDensityIndex(inst, books.get(inst));
+    const cur = ladderDensityIndex(inst);
     const next = Math.max(0, Math.min(LADDER_DENSITIES.length - 1, cur + delta));
     manualLadderDensity.set(inst, next);
     renderLadders();
@@ -573,9 +714,8 @@ els.ladders.addEventListener("pointermove", event => {
   }
   const inst = wrap.dataset.chartInstrument;
   const rect = wrap.getBoundingClientRect();
-  const isAligned = wrap.dataset.aligned === "1";
-  const leftPad = isAligned ? 6 : 8;
-  const rightPad = isAligned ? 0 : 66;
+  const leftPad = Number(wrap.dataset.leftPad || 0);
+  const rightPad = Number(wrap.dataset.rightPad || 0);
   const xFrac = Math.min(1, Math.max(0, (event.clientX - rect.left - leftPad) / Math.max(1, rect.width - leftPad - rightPad)));
   marketChartHover.clear();
   marketChartHover.set(inst, { xFrac });
@@ -664,6 +804,57 @@ function canonicalInstrument(value) {
   return String(value || "").trim().toUpperCase();
 }
 
+function quoteAsset(instrument) {
+  const symbol = canonicalInstrument(instrument).split(".").pop().replace(/P$/, "");
+  return ["USDT", "USDC", "AUSD", "USD"].find(asset => symbol.length > asset.length && symbol.endsWith(asset));
+}
+
+function usdtRate(asset) {
+  if (asset === "USDT") return 1;
+  if (!asset) return null;
+  for (const book of books.values()) {
+    const pair = book.instrument.split(".").pop();
+    if (pair !== asset + "USDT" && pair !== "USDT" + asset) continue;
+    const age = currentViewerUnixMs() - Number(book.last_update_ns) / 1e6;
+    if (!book.valid || !(age >= -1000 && age <= 30000) || !(book.mid > 0)
+        || !(book.best_bid?.price > 0 && book.best_ask?.price >= book.best_bid.price)) continue;
+    return pair === asset + "USDT" ? book.mid : 1 / book.mid;
+  }
+  return null;
+}
+
+function strategyCurrency(strategy) {
+  const assets = new Set(strategyInstruments(strategy || {}).map(quoteAsset));
+  return assets.size === 1 ? [...assets][0] : null;
+}
+
+function asUsdt(value, currency) {
+  const amount = finiteOrNull(value);
+  if (amount === 0) return 0;
+  const rate = usdtRate(currency);
+  return amount == null || rate == null ? null : amount * rate;
+}
+
+function money(value, currency, format = formatDisplayAmount) {
+  return format(asUsdt(value, currency)) || "—";
+}
+
+function marketPrice(instrument, price, format = formatPrice) {
+  return money(price, quoteAsset(instrument), format);
+}
+
+function actorFairValueUsdt(actor) {
+  return actor.fair_value_is_valid
+    ? asUsdt(actor.fair_value_number, quoteAsset(actor.instrument)) : null;
+}
+
+function positionNotional(strategy, instrument, quantity) {
+  if (!quantity) return 0;
+  const actor = (strategy.actors || []).find(a => canonicalInstrument(a.instrument) === instrument && a.fair_value_is_valid);
+  const mark = finiteOrNull(actor?.fair_value_number);
+  return mark > 0 ? asUsdt(quantity * mark, quoteAsset(instrument)) : null;
+}
+
 function applySnapshot(snapshot) {
   if (snapshot.now_unix_ms != null && Number.isFinite(Number(snapshot.now_unix_ms))) {
     viewerClockOffsetMs = Date.now() - Number(snapshot.now_unix_ms);
@@ -691,6 +882,7 @@ function applySnapshot(snapshot) {
   for (const strategy of snapshot.strategies || []) {
     if (shouldApplyStrategyStatus(strategies.get(strategy.strategy_id), strategy)) {
       strategies.set(strategy.strategy_id, strategy);
+      rememberQuoteDistances(strategy);
       if (strategy.strategy_id === chartStrategyId) appendChartStatus(strategy);
       for (const instrument of strategyInstruments(strategy)) {
         if (!feeds.has(instrument)) feeds.set(instrument, { instrument, feed_id: instrument });
@@ -698,6 +890,7 @@ function applySnapshot(snapshot) {
       syncStrategyDraft(strategy);
     }
   }
+  syncLadderSubscriptions();
   updateFairValueMidpointEmas(performance.now());
   marketChartHistory.recordSnapshot(currentViewerUnixMs(), books, strategies, {
     canonicalInstrument,
@@ -774,15 +967,17 @@ function shouldApplyStrategyStatus(existing, incoming) {
 
 function render() {
   renderStatus();
+  renderAccountAssets();
   els.strategyCount.textContent = strategies.size > 0 ? String(strategies.size) : "";
   if (els.strategiesPanel.open) {
     renderStrategyPanel();
   }
   renderAvailable();
-  renderLadders();
+  requestLadderPaint();
 }
 
 function renderStrategyPanel({ force = false } = {}) {
+  updateAllControls();
   const filterItems = Array.from(strategies.values(), strategy => ({
     strategy,
     telemetry: [strategyTelemetryStatus(strategy).label],
@@ -805,12 +1000,14 @@ function renderStrategyPanel({ force = false } = {}) {
   els.strategyPanel.innerHTML = items.length > 0
     ? items.map(renderStrategyRow).join("")
     : `<tr class="empty-row"><td colspan="${STRATEGY_GRID_COLUMNS}">${strategies.size ? "No strategies match these filters" : "No strategy has published status yet"}</td></tr>`;
+  if (hoverDetail?.container === els.strategyPanel) updateHoverDetail();
 }
 
 function strategyPanelHasActiveControl() {
   const active = document.activeElement;
   // Keep links in the DOM through pointer clicks and keyboard activation.
   return Boolean(active && els.strategyPanel.contains(active) && active.closest("[data-strategy-control], a[href]"))
+    || Boolean(els.strategyPanel.querySelector(".strategy-control [title]:hover"))
     || Date.now() < strategyPanelInteractionUntil;
 }
 
@@ -820,7 +1017,7 @@ function markStrategyPanelInteraction() {
 
 const MARKOUT_HORIZONS_SECONDS = [0, 1, 2, 4, 8, 16];
 
-const STRATEGY_GRID_COLUMNS = 18 + MARKOUT_HORIZONS_SECONDS.length;
+const STRATEGY_GRID_COLUMNS = 20 + MARKOUT_HORIZONS_SECONDS.length;
 
 const TELEMETRY_SORT_ORDER = { Online: 0, Stale: 1, Offline: 2, Unknown: 3 };
 
@@ -831,23 +1028,23 @@ const STRATEGY_SORT_VALUES = {
   state: strategy => strategy.mode,
   instruments: strategy => strategyInstruments(strategy).join(","),
   telemetry: strategy => TELEMETRY_SORT_ORDER[strategyTelemetryStatus(strategy).label],
-  pnl: strategy => finiteOrNull(strategy.pnl),
+  pnl: strategy => asUsdt(strategy.pnl, strategyCurrency(strategy)),
   // Positions are in different units, so they compare instrument by
   // instrument in the order the column lists them, never summed.
   positions: strategy => {
     const positions = new Map((strategy.positions || [])
       .map(position => [canonicalInstrument(position.instrument), position.position]));
-    return strategyInstruments(strategy).map(instrument => finiteOrNull(positions.get(instrument) ?? 0));
+    return strategyInstruments(strategy).map(instrument => positionNotional(strategy, instrument, positions.get(instrument) ?? 0));
   },
-  fair_value: strategy => strategy.pnl_mark_valid ? finiteOrNull(strategy.fair_value) : null,
+  fair_value: strategy => (strategy.actors || []).map(actorFairValueUsdt),
   open_orders: strategy => (strategy.active_orders || []).length,
   submits: strategy => finiteOrNull(strategy.submit_actions_sent ?? 0),
   cancels: strategy => finiteOrNull(strategy.cancel_actions_sent ?? 0),
   fills: strategy => finiteOrNull(strategy.fills ?? 0),
   rejects: strategy => finiteOrNull(strategy.rejects),
   cancel_rejects: strategy => finiteOrNull(strategy.cancel_rejects),
-  volume: strategy => finiteOrNull(strategy.fill_volume_quote ?? 0),
-  gas: strategy => finiteOrNull(strategy.gas_spent_mon),
+  volume: strategy => asUsdt(strategy.fill_volume_quote ?? 0, strategyCurrency(strategy)),
+  gas: strategy => asUsdt(strategy.gas_spent_mon, "MON"),
   ...Object.fromEntries(MARKOUT_HORIZONS_SECONDS
     .map(seconds => [`markout_${seconds}s`, strategy => strategyMarkout(strategy, seconds)])),
   errors: strategy => strategyErrorCounts.get(strategy.strategy_id) || 0,
@@ -860,8 +1057,8 @@ const ACTOR_SORT_VALUES = {
   fair_value: actor => actor.fair_value_is_valid ? finiteOrNull(actor.fair_value_number) : null,
 };
 
-function initialStrategySort() {
-  const value = new URLSearchParams(window.location.search).get(URL_PARAM_SORT) || "";
+function initialSort(name) {
+  const value = initialLayoutParams.get(name) || "";
   const descending = value.startsWith("-");
   return { key: descending ? value.slice(1) : value, descending };
 }
@@ -923,20 +1120,133 @@ function renderStrategySortHeaders() {
   }
 }
 
+// Snapshots replace both table rows and ladder cards. Keep their tooltip
+// outside the refreshed markup and read the current value under the pointer.
+function updateHoverDetail() {
+  const tooltip = els.hoverDetail;
+  const { container, x, y } = hoverDetail || {};
+  const target = container && document.elementFromPoint(x, y)?.closest("[data-hover-detail]");
+  if (!target || !container.contains(target)) {
+    tooltip.hidden = true;
+    return;
+  }
+  const detail = target.dataset.hoverDetail;
+  if (tooltip.textContent !== detail) tooltip.textContent = detail;
+  tooltip.hidden = false;
+  const { offsetWidth: width, offsetHeight: height } = tooltip;
+  tooltip.style.left = `${Math.max(8, Math.min(x + 12, window.innerWidth - width - 8))}px`;
+  tooltip.style.top = `${y + height + 16 <= window.innerHeight ? y + 12 : Math.max(8, y - height - 8)}px`;
+}
+
+const quoteDistanceStorageKey = "quote-distances-last:" + (tradeMode?.dataset.account || "");
+const recentQuoteDistances = new Map();
+try {
+  for (const [key, value] of JSON.parse(localStorage.getItem(quoteDistanceStorageKey) || "[]")) {
+    if (value?.quote_breakdown?.midpoint > 0 && value.price > 0) recentQuoteDistances.set(key, value);
+  }
+} catch (_) {}
+let quoteDistanceSaveTimer = null;
+function saveQuoteDistances() {
+  if (quoteDistanceSaveTimer === null) return;
+  clearTimeout(quoteDistanceSaveTimer);
+  quoteDistanceSaveTimer = null;
+  try { localStorage.setItem(quoteDistanceStorageKey, JSON.stringify([...recentQuoteDistances])); } catch (_) {}
+}
+window.addEventListener("pagehide", saveQuoteDistances);
+
+function quoteDistanceKey(strategy, instrument, side) {
+  return JSON.stringify([strategy.strategy_id, instrument, side]);
+}
+
+function innermostQuotes(strategy) {
+  const orders = new Map();
+  for (const order of strategy.active_orders || []) {
+    if (order.time_in_force !== "gtc" || !["resting", "pending_submit"].includes(order.status)
+        || !(order.price > 0)) continue;
+    const key = quoteDistanceKey(strategy, canonicalInstrument(order.instrument), order.side);
+    const inner = orders.get(key);
+    if (!inner || (order.side === "sell" ? order.price < inner.price : order.price > inner.price)
+        || (order.price === inner.price && order.created_timestamp > inner.created_timestamp)) {
+      orders.set(key, order);
+    }
+  }
+  return orders;
+}
+
+function rememberQuoteDistances(strategy) {
+  for (const [key, order] of innermostQuotes(strategy)) {
+    if (!(order.quote_breakdown?.midpoint > 0)) continue;
+    const { instrument, actor_id, side, price, quote_breakdown } = order;
+    const value = { instrument, actor_id, side, price, quote_breakdown };
+    if (JSON.stringify(recentQuoteDistances.get(key)) === JSON.stringify(value)) continue;
+    recentQuoteDistances.set(key, value);
+    if (quoteDistanceSaveTimer === null) quoteDistanceSaveTimer = setTimeout(saveQuoteDistances, 1000);
+  }
+}
+
+function renderQuoteDistances(strategy, instruments, side) {
+  const orders = innermostQuotes(strategy);
+  return instruments.map(instrument => {
+    const key = quoteDistanceKey(strategy, instrument, side);
+    const order = orders.get(key);
+    if (order?.quote_breakdown?.midpoint > 0) return renderQuoteDistance(order);
+    const previous = recentQuoteDistances.get(key);
+    return previous ? renderQuoteDistance(previous, true) : renderQuoteDistance(order);
+  }).join("") || "—";
+}
+
+function renderQuoteDistance(order, held = false) {
+  if (!order) return "<div>—</div>";
+  const quote = order.quote_breakdown;
+  if (!(quote?.midpoint > 0)) {
+    return '<div title="Submission-time breakdown unavailable for this order">—</div>';
+  }
+  const distance = (order.price - quote.midpoint) / quote.midpoint * 10000;
+  const signedBps = (value, decimals) => {
+    const label = formatNumber(value, decimals);
+    return label === "-0" ? "0" : (Number(label) > 0 ? "+" : "") + label;
+  };
+  const skewLabel = value => (order.side === "sell" ? value : -value) < 0 ? "Exit skew" : "Entry skew";
+  const parts = [
+    ["FV vs Mid", quote.fair_value_bps],
+    ["Fair mid offset", quote.fair_mid_offset_bps],
+    ["Half spread", quote.half_spread_bps],
+    [skewLabel(quote.local_skew_bps), quote.local_skew_bps],
+    ["Extra entry widen", quote.local_widen_bps],
+    ["Global " + skewLabel(quote.global_skew_bps).toLowerCase(), quote.global_skew_bps],
+    ["Global extra entry widen", quote.global_widen_bps],
+    ["Price grid", quote.price_grid_bps],
+    ["Post-only bound", quote.post_only_bps],
+    ["Ladder placement", quote.ladder_bps],
+  ];
+  const detail = [
+    ...(held ? ["Last observed quote"] : []),
+    `${order.instrument} · ${order.actor_id}`,
+    `At submission · Mid ${quote.midpoint} · FV ${quote.fair_value} · Order ${order.price}`,
+    ...parts.filter(([, value]) => Number.isFinite(value) && signedBps(value, 6) !== "0")
+      .map(([label, value]) => `${label}  ${signedBps(value, 6)} bps`),
+    `Total  ${signedBps(distance, 6)} bps`,
+  ];
+  return `<div class="quote-distance" data-hover-detail="${escapeHtml(detail.join("\n"))}">${signedBps(distance, 2)}</div>`;
+}
+
 function renderStrategyRow(strategy) {
   const id = escapeHtml(strategy.strategy_id);
   const draft = draftForStrategy(strategy.strategy_id);
   const telemetry = strategyTelemetryStatus(strategy);
-  const busy = strategyControlBusy.has(strategy.strategy_id) ? " disabled" : "";
-  const detailsOpen = Boolean(strategyDetailsOpen.get(strategy.strategy_id));
+  const feedback = strategyControlFeedback.get(strategy.strategy_id);
+  const controlsDisabled = viewerReadOnly || feedback?.state === "pending";
+  const detailsOpen = strategyDetailsOpen.has(strategy.strategy_id);
   const logSelected = strategy.strategy_id === logStrategyId;
   const instruments = strategyInstruments(strategy);
   const laddersVisible = strategyLaddersVisible(instruments);
   const pnl = Number(strategy.pnl);
   const pnlClass = !Number.isFinite(pnl) || pnl === 0 ? "" : pnl > 0 ? " pnl-positive" : " pnl-negative";
-  const fairValue = strategy.pnl_mark_valid
-    ? escapeHtml(formatMaybeNumber(strategy.fair_value))
-    : `<span class="muted" title="PnL mark invalid">invalid</span>`;
+  const fairValue = (strategy.actors || []).map(actor => {
+    const value = actorFairValueUsdt(actor);
+    const title = escapeHtml(`${actor.instrument} · ${actor.valuation}`);
+    return `<div title="${title}">${value === null ? "—" : escapeHtml(formatPrice(value))}</div>`;
+  }).join("") || "—";
   // A strategy holds every Actor while any of its feeds is invalid: not yet
   // seeded, stale (its data arriving too old), crossed (best bid above best
   // ask), or gapped (messages lost on the way here). Name the feeds holding it.
@@ -970,39 +1280,45 @@ function renderStrategyRow(strategy) {
     </td>
     <td class="col-controls">
       <div class="strategy-row-controls">
-        <select data-strategy-id="${id}" data-strategy-control="mode" aria-label="Mode"${viewerReadOnly ? ' disabled title="Run mode cannot be changed in read-only mode"' : busy}>
-          ${["Normal", "ReducePosition", "Stopped"].map(mode => `<option value="${mode}"${draft.mode === mode ? " selected" : ""}>${mode === "ReducePosition" ? "Reduce" : mode}</option>`).join("")}
-        </select>
+        ${STRATEGY_MODE_ACTIONS.map(([action, mode, label, description]) =>
+          `<button type="button" data-strategy-id="${id}" data-strategy-action="${action}" title="${description}"${controlsDisabled || settableMode(strategy.mode) === mode ? " disabled" : ""}${strategyControlPending(feedback, action)}>${label}</button>`
+        ).join("")}
+        ${restartableStrategies.has(strategy.strategy_id)
+          ? `<button type="button" data-strategy-id="${id}" data-strategy-action="restart-process" title="Restart the strategy process and reload the venue position"${controlsDisabled ? " disabled" : ""}${strategyControlPending(feedback, "restart-process")}>Restart</button>` : ""}
         <button type="button" class="${detailsOpen ? "active" : ""}" data-strategy-id="${id}" data-strategy-action="details" aria-label="Details" title="Details" aria-expanded="${detailsOpen}"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v6"/><circle cx="12" cy="7" r="1" fill="currentColor" stroke="none"/></svg></button>
         <button type="button" class="${laddersVisible ? "active" : ""}" aria-label="Ladder" aria-pressed="${laddersVisible}" data-strategy-id="${id}" data-strategy-action="ladder" title="Ladder"${instruments.length > 0 ? "" : " disabled"}><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24"><path fill="var(--ask)" d="M13 2h9v2h-9zM13 6h7v2h-7zM13 10h5v2h-5z"/><path fill="var(--bid)" d="M6 13h5v2H6zM4 17h7v2H4zM2 21h9v2H2z"/></svg></button>
         <button type="button" class="${strategy.strategy_id === chartStrategyId ? "active" : ""}" aria-label="Chart" aria-pressed="${strategy.strategy_id === chartStrategyId}" data-strategy-id="${id}" data-strategy-action="chart" title="Chart"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18M6 16l5-6 4 3 6-8"/></svg></button>
       </div>
+      ${!detailsOpen || feedback?.action === "restart-process" || STRATEGY_MODE_ACTIONS.some(([action]) => action === feedback?.action)
+        ? renderStrategyControlFeedback(feedback) : ""}
     </td>
     <td class="col-log">
       <button type="button" class="${logSelected ? "active" : ""}" aria-label="Log" aria-pressed="${logSelected}" title="Log" data-strategy-id="${id}" data-strategy-action="log"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3h9l4 4v14H6zM14 3v5h5M9 12h7M9 16h7"/></svg></button>
     </td>
     <td class="col-instruments">${instruments.map(instrument => `<div>${escapeHtml(instrument)}</div>`).join("")}</td>
-    <td class="num${pnlClass}">${escapeHtml(finiteOrNull(strategy.pnl)?.toFixed(2) ?? "")}</td>
+    <td class="num${pnlClass}">${escapeHtml(money(strategy.pnl, strategyCurrency(strategy)))}</td>
     <td class="num">${renderStrategyPositions(strategy, instruments)}</td>
     <td class="num">${fairValue}</td>
     <td class="num">${renderFairValueMidpointEma(strategy)}</td>
+    <td class="num">${renderQuoteDistances(strategy, instruments, "sell")}</td>
+    <td class="num">${renderQuoteDistances(strategy, instruments, "buy")}</td>
     <td class="num">${(strategy.active_orders || []).length}</td>
     <td class="num">${escapeHtml(formatInteger(strategy.submit_actions_sent ?? 0))}/${escapeHtml(formatInteger(strategy.cancel_actions_sent ?? 0))}</td>
     <td class="num">${escapeHtml(formatInteger(strategy.fills ?? 0))}</td>
     <td class="num">${escapeHtml(formatInteger(strategy.rejects))}</td>
     <td class="num">${escapeHtml(formatInteger(strategy.cancel_rejects))}</td>
-    <td class="num">${escapeHtml(formatRounded(strategy.fill_volume_quote ?? 0))}</td>
+    <td class="num">${escapeHtml(money(strategy.fill_volume_quote ?? 0, strategyCurrency(strategy)))}</td>
     <td class="num col-errors${strategyErrorCounts.get(strategy.strategy_id) > 0 ? " has-errors" : ""}">${strategyErrorCounts.get(strategy.strategy_id) || 0}</td>
-    <td class="num">${escapeHtml(formatRounded(strategy.gas_spent_mon))}</td>
+    <td class="num">${escapeHtml(money(strategy.gas_spent_mon, "MON"))}</td>
     ${MARKOUT_HORIZONS_SECONDS.map(seconds => renderMarkoutCell(strategy, seconds)).join("")}
   </tr>`;
-  return detailsOpen ? row + renderStrategyDetailRow(strategy, draft, telemetry, busy) : row;
+  return detailsOpen ? row + renderStrategyDetailRow(strategy, draft, telemetry, controlsDisabled ? " disabled" : "") : row;
 }
 
 /// The bot rounds markouts to cents. A strategy built before markouts sends
 /// none, which shows blank and sorts last.
 function strategyMarkout(strategy, seconds) {
-  return markoutNetOfFees((strategy.markouts || []).find(entry => entry.horizon_seconds === seconds));
+  return asUsdt(markoutNetOfFees((strategy.markouts || []).find(entry => entry.horizon_seconds === seconds)), strategyCurrency(strategy));
 }
 
 /// A horizon's markout net of the fees of the fills in it, as the server's
@@ -1017,7 +1333,7 @@ function markoutNetOfFees(entry) {
 function renderMarkoutCell(strategy, seconds) {
   const markout = strategyMarkout(strategy, seconds);
   const sign = markout == null || markout === 0 ? "" : markout > 0 ? " pnl-positive" : " pnl-negative";
-  return `<td class="num${sign}">${escapeHtml(markout?.toFixed(2) ?? "")}</td>`;
+  return `<td class="num${sign}">${escapeHtml(formatDisplayAmount(markout) || "—")}</td>`;
 }
 
 /// Every strategy ID starts with `Strategy:`, so the grid leaves it off.
@@ -1037,8 +1353,46 @@ function renderStrategyPositions(strategy, instruments) {
   const positions = new Map((strategy.positions || [])
     .map(position => [canonicalInstrument(position.instrument), position.position]));
   return instruments
-    .map(instrument => `<div>${escapeHtml(formatMaybeNumber(positions.get(instrument) ?? 0))}</div>`)
+    .map(instrument => `<div>${escapeHtml(formatDisplayAmount(positionNotional(strategy, instrument, positions.get(instrument) ?? 0)) || "—")}</div>`)
     .join("");
+}
+
+function renderAccountAssets() {
+  const accounts = new Map();
+  for (const strategy of strategies.values()) {
+    for (const wallet of strategy.wallets?.length ? strategy.wallets : [strategy.wallet]) {
+      if (!wallet?.address) continue;
+      const instrument = wallet.instrument || strategy.actors?.[0]?.instrument || "";
+      const venue = instrument.split(".")[0];
+      const collateral = wallet.balances?.find(balance => balance.kind === "deposited collateral");
+      const key = JSON.stringify([collateral ? venue : instrument, wallet.address, collateral?.asset]);
+      const previous = accounts.get(key);
+      if (!previous || (wallet.updated_unix_ms || 0) >= (previous.wallet.updated_unix_ms || 0)) {
+        accounts.set(key, { wallet, collateral, label: collateral ? venue : instrument });
+      }
+    }
+  }
+  const rows = Array.from(accounts.values(), ({ wallet, collateral, label }) => {
+    const sampled = Number(wallet.updated_unix_ms);
+    const fresh = sampled > 0 && currentViewerUnixMs() - sampled <= 90000 && !wallet.error;
+    const value = fresh ? money(collateral?.amount ?? wallet.deposit_value?.amount,
+      collateral?.asset ?? wallet.deposit_value?.currency) : "—";
+    const equity = wallet.balances?.find(balance => balance.kind === "account equity");
+    const unrealized = wallet.balances?.find(balance => balance.kind === "unrealized PnL");
+    const isAster = label === "ASTER";
+    const accountValue = balance => fresh && balance ? money(balance.amount, balance.asset) : "—";
+    const address = wallet.address.length > 16 ? wallet.address.slice(0, 6) + "…" + wallet.address.slice(-4) : wallet.address;
+    const updated = sampled ? projectTimestamp(sampled) + " UTC+8" : "";
+    return `<div class="account-asset-row"><span title="${escapeHtml(wallet.address)}">${escapeHtml(label)} · ${escapeHtml(address)}</span>
+      ${isAster ? `<span>Perp account equity <strong>${escapeHtml(accountValue(equity))} USDT</strong></span>
+      <span>Wallet balance ${escapeHtml(value)} USDT</span>
+      <span>Unrealized PnL ${escapeHtml(accountValue(unrealized))} USDT</span>`
+      : `<span>${collateral ? "Wallet balance" : "Deposit value"} <strong>${escapeHtml(value)} USDT</strong></span>`}
+      <span class="muted">${fresh ? "Updated" : "Unavailable"} ${escapeHtml(updated)}</span></div>`;
+  }).join("");
+  const panel = document.getElementById("account-balances");
+  const html = rows || "Waiting for account data…";
+  if (panel.innerHTML !== html) panel.innerHTML = html;
 }
 
 // One block per venue's wallet; strategies built before multi-venue send
@@ -1056,8 +1410,8 @@ function renderWallet(wallet) {
   const stale = !sampled || currentViewerUnixMs() - sampled > 90000;
   const unavailable = Boolean(wallet.error) || stale;
   const balances = (wallet.balances || []).map(balance => `<div class="metric">
-    <span class="metric-label">${escapeHtml(balance.asset)} · ${escapeHtml(balance.kind)}</span>
-    <span class="metric-value">${unavailable ? "unavailable" : escapeHtml(balance.amount)}</span>
+    <span class="metric-label">${escapeHtml(balance.asset)} · ${escapeHtml(balance.kind)} (USDT)</span>
+    <span class="metric-value">${unavailable ? "unavailable" : escapeHtml(money(balance.amount, balance.asset))}</span>
   </div>`).join("");
   return `<div class="wallet-risk">
     <div class="metric"><span class="metric-label">Wallet${wallet.instrument ? " · " + escapeHtml(wallet.instrument) : ""}</span>
@@ -1065,55 +1419,72 @@ function renderWallet(wallet) {
     </div>
     ${balances}
     ${wallet.deposit_value ? `<div class="metric">
-      <span class="metric-label">Deposit value (${escapeHtml(wallet.deposit_value.currency)})</span>
-      <span class="metric-value">${unavailable || !Number.isFinite(wallet.deposit_value.amount) ? "unavailable" : escapeHtml(formatMaybeNumber(wallet.deposit_value.amount))}</span>
+      <span class="metric-label">Deposit value (USDT)</span>
+      <span class="metric-value">${unavailable || !Number.isFinite(wallet.deposit_value.amount) ? "unavailable" : escapeHtml(money(wallet.deposit_value.amount, wallet.deposit_value.currency))}</span>
     </div>` : ""}
     ${wallet.native_balance != null ? `<div class="metric">
-      <span class="metric-label">MON balance (gas)</span>
-      <span class="metric-value">${unavailable ? "unavailable" : escapeHtml(formatMaybeNumber(wallet.native_balance))}</span>
+      <span class="metric-label">Gas balance (USDT)</span>
+      <span class="metric-value">${unavailable ? "unavailable" : escapeHtml(money(wallet.native_balance, "MON"))}</span>
     </div>` : ""}
-    <span class="muted wallet-update">${unavailable ? (sampled ? "Balances unavailable · last update " + new Date(sampled).toISOString() : wallet.error ? "Balances unavailable" : "Waiting for balances")
-      : "Updated " + new Date(sampled).toISOString().slice(11, 19) + " UTC"}</span>
+    <span class="muted wallet-update">${unavailable ? (sampled ? "Balances unavailable · last update " + projectTimestamp(Number(sampled)) + " UTC+8" : wallet.error ? "Balances unavailable" : "Waiting for balances")
+      : "Updated " + projectTimestamp(Number(sampled)).slice(11, 19) + " UTC+8"}</span>
   </div>`;
 }
 
-function renderStrategyDetailRow(strategy, draft, telemetry, busy) {
+function renderStrategyDetailRow(strategy, draft, telemetry, disabled) {
   const id = escapeHtml(strategy.strategy_id);
-  const actors = sortRows(strategy.actors || [], ACTOR_SORT_VALUES, actorSort).map(actor => `<tr>
+  if (strategyCurrency(strategy) !== "USDT") disabled = " disabled";
+  const feedback = strategyControlFeedback.get(strategy.strategy_id);
+  const drawdownFeedback = feedback?.action === "set-drawdown" || feedback?.action === "reset-hwm" ? feedback : null;
+  const sortedActors = sortRows(strategy.actors || [], ACTOR_SORT_VALUES, actorSort);
+  const actors = sortedActors.map(actor => `<tr>
     <td>${escapeHtml(actor.actor_id)}</td>
     <td>${escapeHtml(actor.instrument)}</td>
     <td>${escapeHtml(actor.valuation)}</td>
-    <td>${actor.fair_value_is_valid ? formatMaybeNumber(actor.fair_value_number) : "invalid"}</td>
+    <td>${actor.fair_value_is_valid ? marketPrice(actor.instrument, actor.fair_value_number) : "invalid"}</td>
   </tr>`).join("");
   return `<tr class="strategy-detail-row">
     <td colspan="${STRATEGY_GRID_COLUMNS}">
-      ${renderWalletRisk(strategy)}
-      <div class="strategy-risk-row">
-      <div class="strategy-metrics">
-        ${metric("Seq", formatInteger(strategy.sequence))}
-        ${metric("Last Seen", telemetry.ageLabel)}
-        ${metric("High Water", formatMaybeNumber(strategy.high_water_mark))}
-        ${metric("Drawdown", formatMaybeNumber(strategy.drawdown))}
-      </div>
-      <div class="strategy-controls">
-        <div class="strategy-control">
-          <label>Drawdown Reduce</label>
-          <input type="number" step="any" inputmode="decimal" value="${escapeHtml(draft.drawdown_reduce)}" data-strategy-id="${id}" data-strategy-control="drawdown_reduce">
+      <div class="strategy-details">
+        <div class="detail-settings">
+          ${sortedActors.filter(actor => actor.quote_controls).map(actor =>
+            renderQuoteControlCard(id, actor, draft, disabled, feedback)).join("")}
+          <section class="detail-card">
+            <div class="detail-heading"><h3>Drawdown controls</h3></div>
+            <div class="detail-fields">
+              <div class="strategy-control">
+                <label for="reduce-${id}" title="从策略盈亏高点回撤达到此金额时进入只减仓模式。单位为 USDT，点击 Apply limits 生效。">Drawdown Reduce (USDT)</label>
+                <input type="number" step="any" inputmode="decimal" id="reduce-${id}" value="${escapeHtml(draft.drawdown_reduce)}" data-strategy-id="${id}" data-strategy-control="drawdown_reduce"${disabled}>
+              </div>
+              <div class="strategy-control">
+                <label for="shutdown-${id}" title="从策略盈亏高点回撤达到此金额时停止策略并撤销挂单，保留已有仓位。单位为 USDT，点击 Apply limits 生效。">Drawdown Shutdown (USDT)</label>
+                <input type="number" step="any" inputmode="decimal" id="shutdown-${id}" value="${escapeHtml(draft.drawdown_shutdown)}" data-strategy-id="${id}" data-strategy-control="drawdown_shutdown"${disabled}>
+              </div>
+            </div>
+            <div class="detail-actions">
+              <button type="button" data-strategy-id="${id}" data-strategy-action="set-drawdown"${disabled}${strategyControlPending(drawdownFeedback, "set-drawdown")}>Apply limits</button>
+              <button type="button" data-strategy-id="${id}" data-strategy-action="reset-hwm" title="将当前策略盈亏设为新的高水位，后续回撤从这里计算。"${disabled}${strategyControlPending(drawdownFeedback, "reset-hwm")}>Reset HWM</button>
+              ${renderStrategyControlFeedback(drawdownFeedback)}
+            </div>
+          </section>
         </div>
-        <div class="strategy-control">
-          <label>Drawdown Shutdown</label>
-          <input type="number" step="any" inputmode="decimal" value="${escapeHtml(draft.drawdown_shutdown)}" data-strategy-id="${id}" data-strategy-control="drawdown_shutdown">
+        <div class="detail-status">
+          ${metric("High water mark (USDT)", money(strategy.high_water_mark, strategyCurrency(strategy)))}
+          ${metric("Current drawdown (USDT)", money(strategy.drawdown, strategyCurrency(strategy)))}
+          ${metric("Last seen", telemetry.ageLabel)}
+          ${metric("Sequence", formatInteger(strategy.sequence))}
         </div>
-        <button type="button" data-strategy-id="${id}" data-strategy-action="set-drawdown"${busy}>Apply</button>
-        <button type="button" data-strategy-id="${id}" data-strategy-action="reset-hwm"${busy}>Reset HWM</button>
+        <div class="detail-reference">
+          ${actors ? `<section><h3>Valuation</h3><div class="detail-table-scroll">
+            <table class="actor-table">
+              <thead><tr>${[["actor", "Actor"], ["instrument", "Instrument"], ["valuation", "Valuation"], ["fair_value", "Fair Value (USDT)"]]
+                .map(([key, label]) => `<th${sortAttributes(actorSort, key)}><button type="button" class="sort-button" data-actor-sort="${key}">${label}</button></th>`)
+                .join("")}</tr></thead>
+              <tbody>${actors}</tbody>
+            </table></div></section>` : ""}
+          <section><h3>Account</h3>${renderWalletRisk(strategy)}</section>
+        </div>
       </div>
-      </div>
-      ${actors ? `<table class="actor-table">
-        <thead><tr>${[["actor", "Actor"], ["instrument", "Instrument"], ["valuation", "Valuation"], ["fair_value", "Fair Value"]]
-          .map(([key, label]) => `<th${sortAttributes(actorSort, key)}><button type="button" class="sort-button" data-actor-sort="${key}">${label}</button></th>`)
-          .join("")}</tr></thead>
-        <tbody>${actors}</tbody>
-      </table>` : ""}
     </td>
   </tr>`;
 }
@@ -1160,7 +1531,10 @@ function toggleStrategyLadders(strategyId) {
 /// Pressing Log on the strategy already showing collapses the viewer.
 async function selectLogStrategy(strategyId) {
   logStrategyId = strategyId === logStrategyId ? "" : strategyId;
-  if (logStrategyId) strategyErrorCounts.delete(logStrategyId);
+  if (logStrategyId) {
+    strategyErrorCounts.delete(logStrategyId);
+    unresolvedUnread.delete(logStrategyId);
+  }
   logLines = [];
   // A stale request must not repopulate a viewer the user just closed.
   logRequestToken += 1;
@@ -1179,10 +1553,7 @@ async function loadLogHistory() {
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const body = await response.json();
     if (token !== logRequestToken || strategyId !== logStrategyId) return;
-    // Lines that streamed in while the request was out are newer than its last line.
-    const history = body.lines || [];
-    const lastId = history.length > 0 ? history[history.length - 1].id : 0;
-    logLines = history.concat(logLines.filter(line => line.id > lastId)).slice(-LOG_LINE_LIMIT);
+    logLines = mergeLogLines(body.lines || [], logLines);
     renderLog();
   } catch (error) {
     if (token !== logRequestToken) return;
@@ -1193,6 +1564,10 @@ async function loadLogHistory() {
 /// Pressing Chart on the strategy already charted closes the chart.
 async function selectChartStrategy(strategyId) {
   chartStrategyId = strategyId === chartStrategyId ? "" : strategyId;
+  archiveEnd = null;
+  fillCursors = [];
+  document.getElementById("history-controls").hidden = true;
+  document.getElementById("history-fills").hidden = true;
   chartHistory = null;
   chartLatest = null;
   chartHover = null;
@@ -1204,16 +1579,120 @@ async function selectChartStrategy(strategyId) {
   await loadChartHistory();
 }
 
+let archiveEnd = null;
+let fillCursors = [];
+const historyEl = id => document.getElementById(id);
+const chartWindow = () => historyEl("history-hours").value;
+const windowHours = { "6h": 6, "24h": 24, "3d": 72, "7d": 168, "30d": 720 };
+
+function resetFillPage() {
+  fillCursors = [];
+  loadChartHistory();
+}
+
+historyEl("history-hours").onchange = () => { archiveEnd = null; resetFillPage(); };
+historyEl("history-older").onclick = () => {
+  archiveEnd = Math.ceil(chartHistory.start / 1e6);
+  resetFillPage();
+};
+historyEl("history-newer").onclick = () => {
+  const next = archiveEnd + windowHours[chartWindow()] * 3600000;
+  archiveEnd = next >= chartHistory.latest / 1e6 ? null : next;
+  resetFillPage();
+};
+historyEl("fills-older").onclick = () => {
+  fillCursors.push(chartHistory.fills.at(-1).key);
+  loadChartHistory();
+};
+historyEl("fills-newer").onclick = () => { fillCursors.pop(); loadChartHistory(); };
+historyEl("history-fill").onchange = renderArchivedFill;
+
+function updateOptions(select, options) {
+  if (select.dataset.options === options) return;
+  const previous = select.value;
+  select.innerHTML = options;
+  select.dataset.options = options;
+  if ([...select.options].some(option => option.value === previous)) select.value = previous;
+}
+
+function renderArchiveControls(data) {
+  historyEl("history-controls").hidden = false;
+  const timed = Object.hasOwn(windowHours, data.window);
+  historyEl("history-older").disabled = !timed || !data.start || data.start <= data.earliest;
+  historyEl("history-newer").disabled = !timed || archiveEnd == null || data.end >= data.latest;
+  historyEl("history-dates").textContent = data.start
+    ? projectTimestamp(data.start / 1e6) + " – " + projectTimestamp(data.end / 1e6) + " UTC+8" : "";
+  historyEl("history-fills").hidden = false;
+  historyEl("fills-newer").disabled = !fillCursors.length;
+  historyEl("fills-older").disabled = !data.more_fills;
+  updateOptions(historyEl("history-fill"), data.fills.map(f =>
+    `<option value="${f.key}">${projectTimestamp(f.applied_ts / 1e6)} · ${f.signed_qty > 0 ? "Buy" : "Sell"} · #${f.seq}</option>`).join("")
+    || '<option value="">No fills in window</option>');
+  renderArchivedFill();
+}
+
+function fillDiagnostics(f) {
+  const c = f.context;
+  const elapsed = (end, start) => start > 0 && end >= start ? (end - start) / 1e6 : null;
+  const edge = ref => ref > 0 && f.price > 0 && f.signed_qty
+    ? Math.sign(f.signed_qty) * (ref - f.price) / ref * 10000 : null;
+  return {
+    quote: edge(c?.quote_fv),
+    pre: c?.pre_ns > 0 && c.pre_ns < f.venue_ts ? edge(c.pre_mark) : null,
+    latency: elapsed(f.applied_ts, f.venue_ts),
+    lifetime: elapsed(f.venue_ts, c?.accepted_ns),
+  };
+}
+
+function renderArchivedFill() {
+  const f = chartHistory?.fills?.find(item => item.key === historyEl("history-fill").value);
+  const target = historyEl("fill-markouts");
+  if (!f) { target.textContent = ""; return; }
+  const currency = quoteAsset(f.instrument);
+  const rows = chartHistory.horizons_seconds.map(h => {
+    const m = f.marks.find(m => m.horizon === h);
+    const pending = !m && f.session === strategies.get(chartStrategyId)?.session_id
+      && currentViewerUnixMs() < f.applied_ts / 1e6 + (h + Math.max(0.2,h/4)) * 1000;
+    const net = finiteOrNull(m?.net);
+    return `<tr><td>${h}s</td><td>${m?.mark == null ? (pending ? "Pending" : "Missing") : formatLogTime(m.timestamp_ns)}</td>
+      <td>${money(m?.mark,currency,formatPrice)}</td><td>${money(net == null ? null : net + f.fee,currency)}</td>
+      <td>${money(net,currency)}</td><td>${net == null ? "—" : formatDisplayAmount(net * 10000 / (Math.abs(f.signed_qty)*f.price))}</td></tr>`;
+  }).join("");
+  const stats = fillDiagnostics(f);
+  const metric = (value, unit) => value == null ? "—" : formatDisplayAmount(value) + " " + unit;
+  target.innerHTML = `<p>${escapeHtml(f.instrument)} · ${escapeHtml(f.fill_id)} · ${Math.abs(f.signed_qty)} @ ${money(f.price,currency,formatPrice)} USDT · Fee ${money(f.fee,currency)} USDT</p>
+    <p>Venue fill ${f.venue_ts > 0 ? projectTimestamp(f.venue_ts / 1e6) : "—"} UTC+8 ·
+      <span title="Exchange fill to local application, including clock differences">Fill latency ${metric(stats.latency, "ms")}</span> ·
+      <span title="Exchange acceptance to this fill">Order lifetime ${metric(stats.lifetime, "ms")}</span></p>
+    <table><thead><tr><th>Before fees</th><th>Observed UTC+8</th><th>Reference USDT</th><th>Edge bps</th></tr></thead>
+    <tbody><tr title="Submitted price relative to the original fair value"><td>Quote Edge</td><td>At submit</td>
+      <td>${money(f.context?.quote_fv,currency,formatPrice)}</td><td>${formatDisplayAmount(stats.quote) || "—"}</td></tr>
+    <tr title="Last locally observed Microprice excluding own orders strictly before the exchange fill"><td>Pre-fill Edge</td>
+      <td>${stats.pre == null ? "—" : formatLogTime(f.context.pre_ns)}</td><td>${money(f.context?.pre_mark,currency,formatPrice)}</td>
+      <td>${formatDisplayAmount(stats.pre) || "—"}</td></tr></tbody></table>
+    <table><thead><tr><th title="Measured from local fill application">Horizon</th><th>Marked UTC+8</th><th>Microprice USDT</th><th>Gross USDT</th><th>Net USDT</th><th>Net bps</th></tr></thead><tbody>${rows}</tbody></table>`;
+}
+
+let archiveLoading = false;
+window.setInterval(() => {
+  if (chartStrategyId && chartHistory?.persisted && archiveEnd == null && !archiveLoading) loadChartHistory();
+}, 5000);
+
 async function loadChartHistory() {
   if (!chartStrategyId) return;
   const strategyId = chartStrategyId;
   const token = ++chartRequestToken;
   try {
-    const response = await fetch(`/strategy-history?strategy_id=${encodeURIComponent(strategyId)}`);
+    archiveLoading = true;
+    const params = new URLSearchParams({strategy_id: strategyId, window: chartWindow()});
+    if (archiveEnd != null) params.set("end_ms", String(archiveEnd));
+    if (fillCursors.length) params.set("cursor", String(fillCursors.at(-1)));
+    const response = await fetch("/strategy-history?" + params);
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const body = await response.json();
     if (token !== chartRequestToken || strategyId !== chartStrategyId) return;
     chartHistory = body;
+    if (body.persisted) renderArchiveControls(body);
     chartLatest = null;
     // A status that arrived while the request was out is newer than its
     // last point. One from another run is left to the next status, so a
@@ -1224,7 +1703,7 @@ async function loadChartHistory() {
   } catch (error) {
     if (token !== chartRequestToken) return;
     els.chartBody.innerHTML = `<div class="chart-empty">Failed to load history: ${escapeHtml(String(error))}</div>`;
-  }
+  } finally { if (token === chartRequestToken) archiveLoading = false; }
 }
 
 function chartPointFromStatus(strategy, horizons) {
@@ -1244,6 +1723,15 @@ function chartPointFromStatus(strategy, horizons) {
 /// history at its finest interval.
 function appendChartStatus(strategy) {
   if (!chartHistory) return;
+  if (chartHistory.persisted) {
+    if (archiveEnd != null || chartHistory.window !== "run" || strategy.session_id !== chartHistory.session_id) return;
+    const last = chartHistory.points.at(-1);
+    if (last && strategy.timestamp_ns > last.timestamp_ns) {
+      chartLatest = {timestamp_ns: strategy.timestamp_ns, pnl: finiteOrNull(strategy.pnl), markouts: last.markouts};
+      scheduleChartRender();
+    }
+    return;
+  }
   if (strategy.session_id !== chartHistory.session_id) {
     chartHistory = null;
     chartLatest = null;
@@ -1278,7 +1766,14 @@ function markoutSeriesClass(seconds) {
 
 function chartPoints() {
   if (!chartHistory) return [];
-  return chartLatest ? chartHistory.points.concat([chartLatest]) : chartHistory.points;
+  const points = chartLatest ? chartHistory.points.concat([chartLatest]) : chartHistory.points;
+  const assets = new Set((chartHistory.instruments || []).map(quoteAsset));
+  const currency = chartHistory.persisted ? (assets.size === 1 ? [...assets][0] : null)
+    : strategyCurrency(strategies.get(chartStrategyId));
+  if (currency === "USDT") return points;
+  return points.map(point => ({ ...point, pnl: asUsdt(point.pnl, currency),
+    low: asUsdt(point.low,currency), high: asUsdt(point.high,currency), drawdown: asUsdt(point.drawdown,currency),
+    markouts: point.markouts.map(value => asUsdt(value, currency)) }));
 }
 
 /// Statuses arrive several times a second; redraw at most once a second.
@@ -1295,13 +1790,17 @@ function renderChartPanel() {
     els.chartBody.innerHTML = "";
     return;
   }
-  els.chartTitle.textContent = `${strategyDisplayName(chartStrategyId)} · this run`;
+  els.chartTitle.textContent = `${strategyDisplayName(chartStrategyId)} · ${chartHistory?.persisted ? historyEl("history-hours").selectedOptions[0].text : "this run"}`;
   if (!chartHistory) {
     els.chartBody.innerHTML = `<div class="chart-empty">Loading history…</div>`;
     return;
   }
   const points = chartPoints();
   if (points.length < 2) {
+    if (chartHistory.persisted) {
+      els.chartBody.innerHTML = '<div class="chart-empty">Waiting for recorded samples…</div>';
+      return;
+    }
     const seconds = Math.round(Number(chartHistory.sample_interval_ms || 5000) / 1000);
     els.chartBody.innerHTML = `<div class="chart-empty">Collecting data: the viewer keeps a point every ${seconds}s of this run.</div>`;
     return;
@@ -1316,7 +1815,7 @@ function renderChartPanel() {
     xDomain,
     chart: "pnl",
     series: [{ className: "chart-pnl", values: chartValues(points, point => point.pnl) }],
-    ariaLabel: "PnL over this run",
+    ariaLabel: "PnL in selected window",
   });
   const markoutSvg = horizons.length > 0
     ? renderLineChartSvg({
@@ -1327,20 +1826,20 @@ function renderChartPanel() {
         className: markoutSeriesClass(horizons[index]),
         values: chartValues(points, point => point.markouts[index]),
       })),
-      ariaLabel: "Cumulative markout net of fees by horizon over this run",
+      ariaLabel: "Cumulative markout net of fees by horizon in selected window",
     })
     : `<div class="chart-empty">This strategy reports no markouts.</div>`;
   const legend = horizons.map((seconds, index) => `<span class="chart-legend-item">
       <span class="chart-swatch ${markoutSeriesClass(seconds)}"></span>${escapeHtml(markoutHorizonLabel(seconds))}
-      <span class="chart-legend-value">${escapeHtml(formatChartValue(latest.markouts[index]))}</span>
+      <span class="chart-legend-value">${escapeHtml(formatDisplayAmount(latest.markouts[index]))}</span>
     </span>`).join("");
   els.chartBody.innerHTML = `
     <div class="chart-block">
-      <div class="chart-heading"><span>PnL</span><span class="chart-legend-value">${escapeHtml(formatChartValue(latest.pnl))}</span><span class="muted">since ${escapeHtml(since)}</span></div>
+      <div class="chart-heading"><span>PnL (USDT)</span><span class="chart-legend-value">${escapeHtml(formatDisplayAmount(latest.pnl))}</span><span class="muted">since ${escapeHtml(since)}</span></div>
       ${pnlSvg}
     </div>
     <div class="chart-block">
-      <div class="chart-heading"><span>Cumulative markout, net of fees</span><div class="chart-legend">${legend}</div></div>
+      <div class="chart-heading"><span>Cumulative markout, net of fees (USDT)</span><div class="chart-legend">${legend}</div></div>
       ${markoutSvg}
     </div>
     <div class="chart-tooltip" hidden></div>`;
@@ -1367,7 +1866,8 @@ function renderChartHoverLayer() {
   }
   if (!tooltip) return;
   tooltip.innerHTML = `<div class="chart-tooltip-time">${escapeHtml(formatLogTime(point.timestamp_ns).slice(0, 8))}</div>
-    <div class="chart-tooltip-row"><span>PnL</span><span>${escapeHtml(formatChartValue(point.pnl))}</span></div>
+    <div class="chart-tooltip-row"><span>PnL (USDT)</span><span>${escapeHtml(formatChartValue(point.pnl))}</span></div>
+    ${point.high == null ? "" : `<div>Low ${formatChartValue(point.low)} · High ${formatChartValue(point.high)} · Run drawdown ${formatChartValue(point.drawdown)} USDT</div>`}
     ${horizons.map((seconds, i) => `<div class="chart-tooltip-row"><span><span class="chart-swatch ${markoutSeriesClass(seconds)}"></span>MO ${escapeHtml(markoutHorizonLabel(seconds))}</span><span>${escapeHtml(formatChartValue(point.markouts[i]))}</span></div>`).join("")}`;
   tooltip.hidden = false;
   const box = els.chartBody.getBoundingClientRect();
@@ -1404,15 +1904,42 @@ window.addEventListener("resize", () => {
   if (chartStrategyId) renderChartPanel();
 });
 
+function mergeLogLines(history, updates) {
+  const rows = new Map(history.map(line => [line.id, line]));
+  for (const line of updates) {
+    if ((line.revision || 0) >= (rows.get(line.id)?.revision || 0)) rows.set(line.id, line);
+  }
+  return [...rows.values()].sort((a, b) => a.id - b.id).slice(-LOG_LINE_LIMIT);
+}
+
 function applyStrategyLog(update) {
   const lines = update.lines || [];
   if (update.strategy_id !== logStrategyId) {
-    const errors = lines.filter(countsAsError).length;
-    if (errors > 0) {
+    let errors = 0;
+    for (const line of lines) {
+      if (line.kind === "cancel_reject" && line.revision > 0 && line.level === "error") {
+        if (!unresolvedUnread.has(update.strategy_id)) unresolvedUnread.set(update.strategy_id, new Set());
+        const ids = unresolvedUnread.get(update.strategy_id);
+        if (!ids.has(line.id)) errors++;
+        ids.add(line.id);
+        if (ids.size > LOG_LINE_LIMIT) ids.delete(ids.values().next().value);
+      } else if (line.kind === "cancel_reject" && line.level === "info" && line.revision > 0 &&
+                 unresolvedUnread.get(update.strategy_id)?.delete(line.id)) {
+        errors--;
+      } else if (countsAsError(line)) {
+        errors++;
+      }
+    }
+    if (errors !== 0) {
       strategyErrorCounts.set(update.strategy_id,
         (strategyErrorCounts.get(update.strategy_id) || 0) + errors);
       if (els.strategiesPanel.open) renderStrategyPanel();
     }
+    return;
+  }
+  if (lines.some(line => line.revision > 0)) {
+    logLines = mergeLogLines(logLines, lines);
+    renderLog();
     return;
   }
   logLines = logLines.concat(lines).slice(-LOG_LINE_LIMIT);
@@ -1453,27 +1980,33 @@ const LOG_SIDE_CLASS = {
   "ack:sell": "log-ask",
   "cancel_ack:buy": "log-bid",
   "cancel_ack:sell": "log-ask",
-  "modify_ack:buy": "log-bid",
-  "modify_ack:sell": "log-ask",
+  "amend_ack:buy": "log-bid",
+  "amend_ack:sell": "log-ask",
   "submit:buy": "log-bid",
   "submit:sell": "log-ask",
   "cancel:buy": "log-bid",
   "cancel:sell": "log-ask",
-  "modify:buy": "log-bid",
-  "modify:sell": "log-ask",
+  "amend:buy": "log-bid",
+  "amend:sell": "log-ask",
   "fill:buy": "log-fill",
   "fill:sell": "log-fill",
 };
 
 function renderLogLine(line) {
   const kindClass = LOG_SIDE_CLASS[`${line.kind}:${line.side}`];
+  const text = (line.text || "").replace(/[+-]?\d+\.\d{3,}(?=\s+(?:USDT|bps)\b)/g, (value, offset, lineText) => {
+    if (/@\s*$/.test(lineText.slice(0, offset))) return value;
+    const shown = formatDisplayAmount(value);
+    return value.startsWith("+") && Number(shown) > 0 ? "+" + shown : shown;
+  });
   const title = [
     line.internal_order_id ? `order ${line.internal_order_id}` : "",
     line.transaction_hash ? `tx ${line.transaction_hash}` : "",
+    text !== line.text ? line.text : "",
   ].filter(Boolean).join("\n");
   const classes = `log-line log-${escapeHtml(line.level)}${kindClass ? ` ${kindClass}` : ""}`;
   return `<div class="${classes}"${title ? ` title="${escapeHtml(title)}"` : ""}>
-    <span class="log-time">${escapeHtml(formatLogTime(line.timestamp_ns))}</span><span class="log-text">${escapeHtml(line.text)}</span>${renderLogTx(line.transaction_hash)}
+    <span class="log-time">${escapeHtml(formatLogTime(line.timestamp_ns))}</span><span class="log-text">${line.resolution ? escapeHtml(line.resolution) + " · " : ""}${escapeHtml(text)}</span>${renderLogTx(line.transaction_hash)}
   </div>`;
 }
 
@@ -1485,9 +2018,7 @@ function renderLogTx(hash) {
 function formatLogTime(timestampNs) {
   const ms = Number(timestampNs) / 1e6;
   if (!Number.isFinite(ms) || ms <= 0) return "";
-  const date = new Date(ms);
-  const pad = (value, width = 2) => String(value).padStart(width, "0");
-  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}.${pad(date.getMilliseconds(), 3)}`;
+  return projectTimestamp(ms).slice(11);
 }
 
 function scrollLogToEnd() {
@@ -1548,26 +2079,126 @@ function updateStrategyDraftField(strategyId, field, value) {
 function syncStrategyDraft(strategy) {
   const fresh = draftFromStrategyStatus(strategy);
   const existing = strategyControlDrafts.get(strategy.strategy_id);
-  if (!existing) {
-    strategyControlDrafts.set(strategy.strategy_id, fresh);
-    return;
+  for (const field of Object.keys(existing?.dirty || {})) {
+    if (Object.hasOwn(fresh, field)) {
+      fresh[field] = existing[field];
+      fresh.dirty[field] = true;
+    }
   }
-  const dirty = existing.dirty || {};
-  strategyControlDrafts.set(strategy.strategy_id, {
-    mode: dirty.mode ? existing.mode : fresh.mode,
-    drawdown_reduce: dirty.drawdown_reduce ? existing.drawdown_reduce : fresh.drawdown_reduce,
-    drawdown_shutdown: dirty.drawdown_shutdown ? existing.drawdown_shutdown : fresh.drawdown_shutdown,
-    dirty,
-  });
+  strategyControlDrafts.set(strategy.strategy_id, fresh);
+}
+
+function quoteControlKey(actorId, field) {
+  return JSON.stringify([actorId, field]);
+}
+
+function quoteSettingFields(settings) {
+  if (!settings.tuning) return QUOTE_CONTROL_FIELDS;
+  return settings.tuning.global
+    ? [...QUOTE_CONTROL_FIELDS, ...QUOTE_TUNING_FIELDS, ...GLOBAL_QUOTE_TUNING_FIELDS]
+    : [...QUOTE_CONTROL_FIELDS, ...QUOTE_TUNING_FIELDS];
+}
+
+function quoteSettingValues(actor) {
+  const controls = actor.quote_controls;
+  const settings = {
+    order_notional_limit: controls.order_notional_limit,
+    half_spread_bps: controls.half_spread_bps,
+    fair_mid_offset_bps: controls.fair_mid_offset_bps,
+    max_position_notional: controls.max_position_notional,
+  };
+  if (!controls.supports_notional_settings) return settings;
+  if (controls.notional_tuning) return { ...settings, tuning: controls.notional_tuning };
+  const legacy = controls.tuning;
+  if (!legacy) return settings;
+
+  const mark = actor.fair_value_is_valid && actor.fair_value_number > 0 ? actor.fair_value_number : null;
+  const notional = iterations => mark != null && Number.isFinite(iterations)
+    ? legacy.quantity * iterations * mark
+    : null;
+  const bps = proportion => Number((controls.half_spread_bps * proportion).toPrecision(15));
+  settings.order_notional_limit ??= notional(1);
+  settings.max_position_notional ??= notional(legacy.iterations_max);
+  settings.tuning = {
+    reprice_outward_bps: bps(legacy.prop_maintain),
+    reprice_inward_bps: bps(legacy.prop_improve),
+    local: {
+      full_skew_notional: notional(legacy.iterations_widen),
+      entry_skew_bps: bps(legacy.prop_skew_entry),
+      exit_skew_bps: bps(legacy.prop_skew_exit),
+      extra_entry_widen_bps: bps(legacy.prop_skew_entry_widen),
+    },
+  };
+  if (legacy.global) {
+    const global = legacy.global;
+    settings.tuning.global = {
+      max_position_notional: notional(global.global_iterations_max),
+      skew: {
+        full_skew_notional: notional(global.global_iterations_widen),
+        entry_skew_bps: bps(global.prop_skew_global_entry),
+        exit_skew_bps: bps(global.prop_skew_global_exit),
+        extra_entry_widen_bps: bps(global.prop_skew_global_entry_widen),
+      },
+    };
+  }
+  return settings;
+}
+
+function quoteControlPayload(actor, draft) {
+  const actor_id = actor.actor_id;
+  const values = {};
+  for (const [field, label] of quoteSettingFields(quoteSettingValues(actor))) {
+    const value = draft[quoteControlKey(actor_id, field)]?.trim();
+    if (!value || !Number.isFinite(Number(value))) throw new Error(`Enter a number for ${label}`);
+    const parts = field.split(".");
+    const name = parts.pop();
+    const target = parts.reduce((parent, part) => parent[part] ??= {}, values);
+    target[name] = Number(value);
+  }
+  return actor.quote_controls.supports_notional_settings
+    ? { command: "set_quoter_settings", actor_id, settings: values }
+    : { command: "set_quoter_controls", actor_id, ...values };
+}
+
+function renderQuoteControlCard(id, actor, draft, disabled, feedback) {
+  const fields = quoteSettingFields(quoteSettingValues(actor));
+  if (quoteAsset(actor.instrument) !== "USDT") disabled = " disabled";
+  const quoteFeedback = feedback?.action === "set-quote-settings" && feedback.actorId === actor.actor_id ? feedback : null;
+  return `<section class="detail-card quote-tuning">
+    <div class="detail-heading"><h3>Quote settings</h3><span>${escapeHtml(actor.actor_id)} · ${escapeHtml(actor.instrument)}</span></div>
+    <div class="detail-fields">
+    ${fields.map(([field, label, help]) => {
+      const key = quoteControlKey(actor.actor_id, field);
+      return `<label class="strategy-control">
+        <span class="metric-label" title="${help}">${label}</span>
+        <input title="${help}" type="number" step="any" inputmode="decimal" value="${escapeHtml(draft[key])}" data-strategy-id="${id}" data-strategy-control="${escapeHtml(key)}"${disabled}>
+      </label>`;
+    }).join("")}
+    </div>
+    <div class="detail-actions">
+      <button type="button" data-strategy-id="${id}" data-actor-id="${escapeHtml(actor.actor_id)}" data-strategy-action="set-quote-settings"${disabled}${strategyControlPending(quoteFeedback, "set-quote-settings")}>Apply quotes</button>
+      ${renderStrategyControlFeedback(quoteFeedback)}
+    </div>
+  </section>`;
 }
 
 function draftFromStrategyStatus(strategy) {
-  return {
-    mode: settableMode(strategy.mode),
-    drawdown_reduce: String(strategy.drawdown_reduce ?? ""),
-    drawdown_shutdown: String(strategy.drawdown_shutdown ?? ""),
+  const draft = {
+    drawdown_reduce: strategyCurrency(strategy) === "USDT" ? String(strategy.drawdown_reduce ?? "") : money(strategy.drawdown_reduce, strategyCurrency(strategy), formatMaybeNumber),
+    drawdown_shutdown: strategyCurrency(strategy) === "USDT" ? String(strategy.drawdown_shutdown ?? "") : money(strategy.drawdown_shutdown, strategyCurrency(strategy), formatMaybeNumber),
     dirty: {},
   };
+  for (const actor of strategy.actors || []) {
+    if (!actor.quote_controls) continue;
+    const settings = quoteSettingValues(actor);
+    const currency = quoteAsset(actor.instrument);
+    for (const [field] of quoteSettingFields(settings)) {
+      const value = field.split(".").reduce((parent, part) => parent?.[part], settings);
+      draft[quoteControlKey(actor.actor_id, field)] = field.endsWith("_bps") || currency === "USDT"
+        ? String(value ?? "") : money(value, currency, formatMaybeNumber);
+    }
+  }
+  return draft;
 }
 
 function draftForStrategy(strategyId) {
@@ -1586,13 +2217,39 @@ function settableMode(mode) {
   return "Normal";
 }
 
-async function sendStrategyControl(strategyId, payload) {
-  if (strategyControlBusy.has(strategyId)) return;
-  strategyControlBusy.add(strategyId);
-  renderStrategyPanel();
-  const appliedFields = strategyControlFieldsForPayload(payload);
+function strategyControlPending(feedback, action) {
+  return feedback?.state === "pending" && feedback.action === action ? ' aria-busy="true"' : "";
+}
+
+function renderStrategyControlFeedback(feedback) {
+  if (!feedback) return "";
+  return `<span class="control-feedback ${feedback.state}" data-strategy-id="${escapeHtml(feedback.strategyId)}">${escapeHtml(feedback.label)} · ${escapeHtml(feedback.message)}</span>`;
+}
+
+function setStrategyControlFeedback(strategyId, control, state, message) {
+  const feedback = { ...control, strategyId, state, message };
+  strategyControlFeedback.set(strategyId, feedback);
+  document.getElementById("strategy-control-announcement").textContent =
+    `${strategyDisplayName(strategyId)} · ${control.label} · ${message}`;
+  renderStrategyPanel({ force: true });
+  if (state === "success") {
+    setTimeout(() => {
+      if (strategyControlFeedback.get(strategyId) !== feedback) return;
+      strategyControlFeedback.delete(strategyId);
+      els.strategyPanel.querySelector(`.control-feedback.success[data-strategy-id="${CSS.escape(strategyId)}"]`)?.remove();
+    }, 4000);
+  }
+}
+
+async function sendStrategyControl(strategyId, control, payload) {
+  if (viewerReadOnly || strategyControlFeedback.get(strategyId)?.state === "pending") return;
+  const previousSession = strategies.get(strategyId)?.session_id;
+  setStrategyControlFeedback(strategyId, control, "pending", "Sending…");
+  let state;
+  let message;
   try {
     const headers = { "Content-Type": "application/json" };
+    if (tradeMode?.dataset.account) headers["X-Live-Viewer-Trade-Intent"] = "1";
     if (viewerControlToken) {
       headers["X-Control-Token"] = viewerControlToken;
     }
@@ -1602,42 +2259,132 @@ async function sendStrategyControl(strategyId, payload) {
       body: JSON.stringify({ strategy_id: strategyId, ...payload }),
     });
     const body = await parseControlResponse(response);
-    if (body.status) {
+    if (body.status && shouldApplyStrategyStatus(strategies.get(strategyId), body.status)) {
       body.status.received_unix_ms = currentViewerUnixMs();
       strategies.set(body.status.strategy_id, body.status);
+      rememberQuoteDistances(body.status);
+      syncStrategyDraft(body.status);
     }
-    if (!response.ok || !body.accepted) {
-      window.alert(body.message || "strategy control rejected");
-    } else {
-      clearStrategyDraftDirtyFields(strategyId, appliedFields);
-      if (body.status) {
-        syncStrategyDraft(body.status);
+    if (response.ok && body.accepted === true && payload.command === "restart_process") {
+      setStrategyControlFeedback(strategyId, control, "pending", "Waiting for the new process…");
+      const current = await waitForStrategyRestart(strategyId, previousSession);
+      state = current ? "success" : "unconfirmed";
+      message = current
+        ? `Restarted · State ${current.mode}`
+        : "Restart queued, but no new strategy status was received.";
+    } else if (response.ok && body.accepted === true) {
+      clearStrategyDraftDirtyFields(strategyId, strategyControlFieldsForPayload(payload));
+      const current = strategies.get(strategyId);
+      if (current) {
+        syncStrategyDraft(current);
       }
+      state = "success";
+      message = payload.command === "set_mode" && current?.mode
+        ? `Accepted · State ${current.mode}`
+        : "Applied";
+    } else if (body.accepted === false && response.status < 500 && !/timed out/i.test(body.message || "")) {
+      state = "error";
+      message = body.message || "Rejected";
+    } else {
+      state = "unconfirmed";
+      message = "No confirmation received. Check the strategy state before retrying.";
     }
-  } catch (error) {
-    window.alert(String(error));
-  } finally {
-    strategyControlBusy.delete(strategyId);
-    render();
+  } catch (_) {
+    state = "unconfirmed";
+    message = "No confirmation received. Check the strategy state before retrying.";
   }
+  setStrategyControlFeedback(strategyId, control, state, message);
+  render();
+  return state;
+}
+
+async function waitForStrategyRestart(strategyId, previousSession) {
+  const deadline = performance.now() + 90000;
+  while (performance.now() < deadline) {
+    const status = strategies.get(strategyId);
+    if (status?.session_id && status.session_id !== previousSession) return status;
+    await new Promise(resolve => setTimeout(resolve, 250));
+  }
+  return null;
 }
 
 async function parseControlResponse(response) {
-  const text = await response.text();
-  if (!text.trim()) {
-    return { accepted: response.ok, message: response.statusText || `HTTP ${response.status}` };
-  }
   try {
-    return JSON.parse(text);
-  } catch (_) {
-    return { accepted: false, message: text.trim() || response.statusText || `HTTP ${response.status}` };
-  }
+    const body = await response.json();
+    if (body && typeof body.accepted === "boolean") return body;
+  } catch (_) {}
+  return {
+    accepted: response.status >= 400 && response.status < 500 ? false : undefined,
+    message: response.statusText || `HTTP ${response.status}`,
+  };
 }
 
 function strategyControlFieldsForPayload(payload) {
-  if (payload.command === "set_mode") return ["mode"];
   if (payload.command === "set_drawdown_params") return ["drawdown_reduce", "drawdown_shutdown"];
+  if (payload.command === "set_quoter_controls") {
+    return QUOTE_CONTROL_FIELDS.map(([field]) => quoteControlKey(payload.actor_id, field));
+  }
+  if (payload.command === "set_quoter_settings") {
+    return quoteSettingFields(payload.settings).map(([field]) => quoteControlKey(payload.actor_id, field));
+  }
   return [];
+}
+
+if (tradeMode?.dataset.account) {
+  const dialog = document.getElementById("trade-password-dialog");
+  const password = document.getElementById("trade-password");
+  const error = document.getElementById("trade-password-error");
+  const submit = dialog.querySelector('[type="submit"]');
+  tradeMode.textContent = viewerReadOnly ? "Enter trading mode" : "Switch to read-only";
+  tradeMode.addEventListener("click", async () => {
+    if (viewerReadOnly) {
+      error.hidden = true;
+      dialog.showModal();
+      return;
+    }
+    const status = document.getElementById("header-action-status");
+    status.textContent = "";
+    tradeMode.disabled = true;
+    tradeMode.textContent = "Switching…";
+    try {
+      const response = await fetch("/trade-mode/lock", {
+        method: "POST", headers: { "X-Live-Viewer-Trade-Intent": "1" }, redirect: "error",
+      });
+      if (!response.ok) throw new Error("Could not switch to read-only");
+      window.location.reload();
+    } catch (error) {
+      status.textContent = error.message;
+      tradeMode.disabled = false;
+      tradeMode.textContent = "Switch to read-only";
+    }
+  });
+  document.getElementById("trade-password-cancel").addEventListener("click", () => dialog.close());
+  dialog.addEventListener("close", () => { password.value = ""; });
+  document.getElementById("trade-password-form").addEventListener("submit", async event => {
+    event.preventDefault();
+    const credentials = new TextEncoder().encode(`${tradeMode.dataset.account}:${password.value}`);
+    password.value = "";
+    submit.disabled = true;
+    submit.textContent = "Unlocking…";
+    error.hidden = true;
+    try {
+      const response = await fetch("/trade-mode/unlock", {
+        method: "POST",
+        headers: {
+          "X-Live-Viewer-Trade-Intent": "1",
+          "X-Live-Viewer-Reauth": `Basic ${btoa(String.fromCharCode(...credentials))}`,
+        },
+        redirect: "error",
+      });
+      if (!response.ok) throw new Error("Password verification failed");
+      window.location.reload();
+    } catch (failure) {
+      error.textContent = failure.message;
+      error.hidden = false;
+      submit.disabled = false;
+      submit.textContent = "Unlock";
+    }
+  });
 }
 
 function clearStrategyDraftDirtyFields(strategyId, fields) {
@@ -1698,7 +2445,19 @@ function renderStrategySelector(instrument) {
   return `<select class="market-strat-select" data-instrument="${escapeHtml(instrument)}" title="Select strategy for fair value &amp; orders">${opts}</select>`;
 }
 
+function requestLadderPaint() {
+  const delay = lastLadderPaint + Number(bookRefresh.value) - performance.now();
+  if (marketView === "grid" || delay <= 0) {
+    renderLadders();
+  } else if (bookRefreshTimer === null) {
+    bookRefreshTimer = window.setTimeout(renderLadders, delay);
+  }
+}
+
 function renderLadders() {
+  window.clearTimeout(bookRefreshTimer);
+  bookRefreshTimer = null;
+  lastLadderPaint = performance.now();
   window.clearTimeout(ladderMotionTimer);
   // Update in place so adding/removing a ladder does not replace focused controls.
   syncStrategyLadderButtons();
@@ -1714,6 +2473,7 @@ function renderLadders() {
   if (instruments.length === 0) {
     if (!emptyLaddersRendered) {
       els.ladders.innerHTML = `<div class="empty">0 ladders</div>`;
+      if (hoverDetail?.container === els.ladders) updateHoverDetail();
       emptyLaddersRendered = true;
       ladderMotion.states.clear();
       ladderMotion.tradeStates.clear();
@@ -1723,19 +2483,22 @@ function renderLadders() {
   emptyLaddersRendered = false;
   if (marketView === "grid") {
     els.ladders.innerHTML = instruments.map(renderGridTile).join("");
+    if (hoverDetail?.container === els.ladders) updateHoverDetail();
     drawVisibleMarketCharts();
     return;
   }
   els.ladders.innerHTML = instruments.map(renderLadder).join("");
-  ladderMotion.apply(els.ladders, books, formatPrice, performance.now(), currentViewerUnixMs());
+  if (hoverDetail?.container === els.ladders) updateHoverDetail();
+  ladderMotion.apply(els.ladders, books, (instrument, price) => marketPrice(instrument, price),
+    performance.now(), currentViewerUnixMs());
   drawVisibleMarketCharts();
   const delay = ladderMotion.nextDelay();
-  if (delay !== null) ladderMotionTimer = window.setTimeout(renderLadders, delay);
+  if (delay !== null) ladderMotionTimer = window.setTimeout(requestLadderPaint, delay);
 }
 
 function renderGridTile(instrument) {
   const book = books.get(instrument);
-  const spr = book?.spread_bps != null ? `${formatNumber(book.spread_bps, 1)}b` : "";
+  const spr = book?.spread_bps != null ? `${formatNumber(book.spread_bps, 1)} bps` : "";
   const stratId = chosenStrategyIdForInstrument(instrument);
   const strat = stratId ? strategies.get(stratId) : null;
   const actor = strat ? (strat.actors || []).find(a => canonicalInstrument(a.instrument) === canonicalInstrument(instrument)) : null;
@@ -1744,9 +2507,12 @@ function renderGridTile(instrument) {
   let dMidHtml = "";
   if (fv !== null && mid !== null && mid > 0) {
     const bps = ((fv - mid) / mid) * 10000;
-    dMidHtml = `<span class="grid-tile-meta ${bps >= 0 ? "pos" : "neg"}">Δ ${bps >= 0 ? "+" : ""}${bps.toFixed(1)}b</span>`;
+    dMidHtml = `<span class="grid-tile-meta ${bps >= 0 ? "pos" : "neg"}">Δ ${bps >= 0 ? "+" : ""}${bps.toFixed(1)} bps</span>`;
   }
-  return `<section class="grid-tile" data-instrument="${escapeHtml(instrument)}">
+  const size = priceChartSizes.get(canonicalInstrument(instrument)) || "medium";
+  const index = PRICE_CHART_SIZES.indexOf(size);
+  const sizeButton = (next, label, glyph) => `<button type="button" class="ladder-zoom-btn" data-price-size="${next || ""}" data-instrument="${escapeHtml(instrument)}" title="${label}" aria-label="${label}"${next ? "" : " disabled"}>${glyph}</button>`;
+  return `<section class="grid-tile" data-size="${size}" data-instrument="${escapeHtml(instrument)}">
     <div class="grid-tile-header ladder-drag-handle" title="Drag to reorder">
       <div class="grid-tile-title">
         <span class="instrument">${escapeHtml(instrument)}</span>
@@ -1755,6 +2521,10 @@ function renderGridTile(instrument) {
       </div>
       <div class="ladder-header-actions">
         ${renderStrategySelector(instrument)}
+        <div class="ladder-zoom-group" role="group" aria-label="Price chart size">
+          ${sizeButton(PRICE_CHART_SIZES[index - 1], "Shrink price chart", "−")}
+          ${sizeButton(PRICE_CHART_SIZES[index + 1], "Enlarge price chart", "+")}
+        </div>
         <button class="remove" type="button" data-instrument="${escapeHtml(instrument)}" title="Remove" aria-label="Remove">×</button>
       </div>
     </div>
@@ -1788,7 +2558,8 @@ function drawVisibleMarketCharts() {
       nowMs,
       compact,
       hover: marketChartHover.get(inst) || null,
-      formatPrice,
+      formatPrice: value => marketPrice(inst, value),
+      formatTick: value => marketPrice(inst, value),
       domMapper,
       showOrders: marketShowOrders,
     });
@@ -1805,54 +2576,33 @@ function removeLadderFromEvent(event) {
   renderLadders();
 }
 
-function ladderDensityIndex(instrument, book) {
-  const canonical = canonicalInstrument(instrument);
-  if (manualLadderDensity.has(canonical)) return manualLadderDensity.get(canonical);
-  const tickSize = marketChartHistory.byInstrument.get(canonical)?.tickSize;
-  if (!book || !tickSize || tickSize <= 0) return 0;
-  const asks = book.asks || [];
-  const bids = book.bids || [];
-  const baseDepth = maxLevels || serverBookDepth;
-  // Choose the largest readable row height that fits at least ~4 nonzero levels
-  // on each side within the global `Levels` vertical budget (`baseDepth * 24px`).
-  const wantIdx = Math.min(3, Math.max(0, baseDepth - 1));
-  const askSpan = asks.length > 1
-    ? (Number(asks[Math.min(wantIdx, asks.length - 1)].price) - Number(asks[0].price)) / tickSize
-    : 0;
-  const bidSpan = bids.length > 1
-    ? (Number(bids[0].price) - Number(bids[Math.min(wantIdx, bids.length - 1)].price)) / tickSize
-    : 0;
-  const neededTicks = Math.ceil(Math.max(askSpan, bidSpan)) + 1;
-  for (let i = 0; i < LADDER_DENSITIES.length; i++) {
-    const fits = Math.max(baseDepth, Math.round((baseDepth * 24) / LADDER_DENSITIES[i].rowPx));
-    if (fits >= neededTicks) return i;
-  }
-  return LADDER_DENSITIES.length - 1;
+function ladderDensityIndex(instrument) {
+  return manualLadderDensity.get(canonicalInstrument(instrument)) ?? 0;
 }
 
 function renderLadder(instrument) {
   const book = books.get(instrument);
   const feed = feeds.get(instrument) || {};
   const channel = (feed.channel || "").trim();
-  const meta = [
+  const expanded = marketView === "both" || expandedLadders.has(canonicalInstrument(instrument));
+  const meta = escapeHtml([
     channel && channel.toLowerCase() !== "default" ? channel : null,
     book?.publisher_sequence != null ? `seq ${book.publisher_sequence}` : null,
-    book?.mid != null ? `mid ${formatPrice(book.mid)}` : null,
+    !expanded && book?.mid != null ? `mid ${marketPrice(book.instrument, book.mid)} USDT` : null,
     book?.spread_bps != null ? `${formatNumber(book.spread_bps, 2)} bps` : null,
-  ].filter(Boolean).join(" · ");
+  ].filter(Boolean).join(" · ") || feed.feed_id || "");
   // Until a snapshot arrives the ladder holds only what was published since
   // this viewer connected, so it reads as a thin book rather than the market.
   const unseeded = book != null && book.valid === false;
   const orderLevels = orderLevelsForInstrument(instrument);
-  const fairValue = renderLadderFairValue(instrument);
-  const expanded = marketView === "both" || expandedLadders.has(canonicalInstrument(instrument));
-  const densityIdx = expanded ? ladderDensityIndex(instrument, book) : 0;
+  const fairValues = ladderFairValues(instrument);
+  const densityIdx = expanded ? ladderDensityIndex(instrument) : 0;
   const density = LADDER_DENSITIES[densityIdx];
-  const body = book
-    ? renderBookRows(book, orderLevels, instrument, { contiguousTicks: expanded, rowPx: density.rowPx })
+  const body = book || expanded
+    ? renderBookRows(book || { instrument }, orderLevels, instrument, { contiguousTicks: expanded, rowPx: density.rowPx })
     : `<div class="waiting">waiting for data</div>`;
   const innerBody = expanded
-    ? `<div class="ladder-body-split" style="--level-height:${density.rowPx}px;--ladder-font-size:${density.fontPx}px">
+    ? `<div class="ladder-body-split" style="--book-body-height:${((maxLevels || serverBookDepth) * 2 + 1) * 24 + 48}px;--level-height:${density.rowPx}px;--ladder-font-size:${density.fontPx}px">
         <div class="ladder-chart-pane">
           <div class="ladder-chart-wrap" data-chart-instrument="${escapeHtml(instrument)}" data-aligned="1">
             <canvas class="market-price-canvas" data-market-canvas="${escapeHtml(instrument)}"></canvas>
@@ -1870,41 +2620,40 @@ function renderLadder(instrument) {
     : "";
   return `<section class="ladder${unseeded ? " unseeded" : ""}${expanded ? " expanded" : ""}" data-instrument="${escapeHtml(instrument)}">
     <div class="ladder-header">
-      <div class="instrument ladder-drag-handle" title="Drag to reorder ladders">${escapeHtml(instrument)}</div>
+      <div class="instrument ladder-drag-handle" data-hover-detail="${escapeHtml(instrument)} · Drag to reorder ladders">${escapeHtml(instrument)}</div>
       <div class="ladder-header-actions">
         ${expanded ? renderStrategySelector(instrument) : ""}
         ${zoomControls}
         <button class="ladder-expand-btn${expanded ? " active" : ""}" type="button" data-expand-ladder="${escapeHtml(instrument)}" aria-pressed="${expanded}" title="${expanded ? "Hide chart" : "Show live price &amp; order-lifetime chart"}">Chart</button>
         <button class="remove" type="button" data-instrument="${escapeHtml(instrument)}" title="Remove ladder" aria-label="Remove ladder">×</button>
       </div>
-      <div class="ladder-meta">${escapeHtml(meta || feed.feed_id || "")}</div>
-      ${renderOrderTotals(orderLevels, fairValue)}
+      <div class="ladder-meta"${meta ? ` data-hover-detail="${meta}"` : ""}>${meta}</div>
+      ${renderOrderTotals(orderLevels, fairValues)}
     </div>
     ${unseeded ? `<div class="unseeded-note">not seeded &middot; waiting for a snapshot</div>` : ""}
     ${innerBody}
   </section>`;
 }
 
-function renderLadderFairValue(instrument) {
+function ladderFairValues(instrument) {
   const canonical = canonicalInstrument(instrument);
   const matching = Array.from(strategies.values()).filter(strategy =>
     strategyInstruments(strategy).includes(canonical));
-  if (matching.length !== 1) return "";
+  if (matching.length !== 1) return [];
   const actorsByLabel = new Map();
   for (const actor of matching[0].actors || []) {
     if (canonicalInstrument(actor.instrument) !== canonical) continue;
     const value = finiteOrNull(actor.fair_value_number);
-    const label = actor.fair_value_is_valid && value !== null ? formatPrice(value) : "invalid";
+    const valid = actor.fair_value_is_valid && value !== null;
+    const label = valid ? marketPrice(instrument, value) + " USDT" : "invalid";
     const actors = actorsByLabel.get(label) || [];
     actors.push(actor.actor_id);
     actorsByLabel.set(label, actors);
   }
-  return Array.from(actorsByLabel, ([label, actors]) =>
-    `<span class="ladder-fair-value" title="${escapeHtml(actors.join(", "))} fair value">${escapeHtml(label)}</span>`
-  ).join("");
+  return Array.from(actorsByLabel, ([label, actors]) => ({ label, actors }));
 }
 
-function renderOrderTotals(orderLevels, fairValue = "") {
+function renderOrderTotals(orderLevels, fairValues = []) {
   const totals = { buy: { count: 0, quantity: 0 }, sell: { count: 0, quantity: 0 } };
   for (const [key, level] of orderLevels) {
     const total = totals[key.split("|")[0]];
@@ -1912,16 +2661,27 @@ function renderOrderTotals(orderLevels, fairValue = "") {
     total.count += level.count;
     total.quantity += level.quantity;
   }
-  return `<div class="ladder-order-totals" title="Open strategy orders across all price levels; quantities are remaining base-asset amounts. Includes submitted orders and pending cancels.">
-    <span class="bid-order-total" aria-label="Bids">${totals.buy.count} ord ${escapeHtml(formatQuantity(totals.buy.quantity))} qty</span>
-    <span class="ask-order-total" aria-label="Offers">${totals.sell.count} ord ${escapeHtml(formatQuantity(totals.sell.quantity))} qty</span>
-    ${fairValue}
-  </div>`;
+  const bid = `${totals.buy.count} ord ${formatQuantity(totals.buy.quantity)} qty`;
+  const offer = `${totals.sell.count} ord ${formatQuantity(totals.sell.quantity)} qty`;
+  const detail = [
+    `Bids · ${bid}`,
+    `Offers · ${offer}`,
+    ...fairValues.map(({ label, actors }) => `${actors.join(", ")} fair value · ${label}`),
+    "Remaining quantities across all price levels, including submitted orders and pending cancels.",
+  ].join("\n");
+  const prices = fairValues.map(({ label }) =>
+    `<span class="ladder-fair-value">${escapeHtml(label)}</span>`
+  ).join("");
+  return `<div class="ladder-order-totals" data-hover-detail="${escapeHtml(detail)}">`
+    + `<span class="bid-order-total" aria-label="Bids">${escapeHtml(bid)}</span>`
+    + `<span class="ask-order-total" aria-label="Offers">${escapeHtml(offer)}</span>`
+    + prices + "</div>";
 }
 
 function renderBookRows(book, orderLevels, instrument = null, { contiguousTicks = false, rowPx = 24 } = {}) {
   const baseDepth = maxLevels || serverBookDepth;
-  let depth = baseDepth;
+  // Keep the same number of rows above and below the mid for every snapshot.
+  const depth = contiguousTicks ? Math.max(1, Math.floor(((2 * baseDepth + 1) * 24 / rowPx - 1) / 2)) : baseDepth;
   const asks = (book.asks || []).slice(0, depth).map(level => ({...level, cls: "ask-row"}));
   const bids = (book.bids || []).slice(0, depth).map(level => ({...level, cls: "bid-row"}));
   const tradeLevels = tradeLevelsForBook(book);
@@ -1935,9 +2695,7 @@ function renderBookRows(book, orderLevels, instrument = null, { contiguousTicks 
 
   let upper;
   let lower;
-  let spreadTicks = [];
-  let rangeNote = "";
-  let omitSpreadRow = false;
+  let rangeNote = () => "";
 
   if (contiguousTicks && tickSize && Number.isFinite(bestAsk) && Number.isFinite(bestBid) && bestAsk > bestBid) {
     const tickKey = p => Math.round(Number(p) / tickSize);
@@ -1945,23 +2703,6 @@ function renderBookRows(book, orderLevels, instrument = null, { contiguousTicks 
     const bidByTick = new Map((book.bids || []).map(l => [tickKey(l.price), l]));
     const bestAskTick = tickKey(bestAsk);
     const bestBidTick = tickKey(bestBid);
-    const gapTicks = bestAskTick - bestBidTick - 1;
-
-    // Total vertical budget matches a normal dense ladder at `baseDepth`: (2 * baseDepth + 1) * 24px.
-    const totalBudgetPx = (2 * baseDepth + 1) * 24;
-    const totalRowBudget = Math.max(3, Math.floor(totalBudgetPx / Math.max(8, rowPx)));
-    const maxSpreadRows = Math.max(0, Math.floor(totalRowBudget / 3));
-    let centerRows = 1;
-    if (gapTicks >= 0 && gapTicks <= maxSpreadRows) {
-      omitSpreadRow = true;
-      centerRows = gapTicks;
-      for (let k = bestAskTick - 1; k > bestBidTick; k--) {
-        const px = Number((k * tickSize).toPrecision(10));
-        spreadTicks.push({ price: px, quantity: 0, cls: "emptied-row spread-tick-row" });
-      }
-    }
-    depth = Math.max(1, Math.floor((totalRowBudget - centerRows) / 2));
-
     upper = [];
     for (let i = depth - 1; i >= 0; i--) {
       const k = bestAskTick + i;
@@ -1982,24 +2723,29 @@ function renderBookRows(book, orderLevels, instrument = null, { contiguousTicks 
       ...Array.from(tradeLevels.values(), level => level.price),
     ].filter(price => !insideSpread(Number(price))));
     const traded = new Set(Array.from(tradeLevels.values(), level => Number(level.price)));
-    const layout = instrument
+    const animated = instrument && !contiguousTicks
       ? ladderMotion.layout(instrument, book, normalRows, depth, performance.now(), traded)
       : normalRows;
+    // A held animation can still be split at the previous spread.
+    // Use the current snapshot whenever the transition would cross the new spread.
+    const crossed = animated.upper.some(row => row.cls === "bid-row" || row.price < bestAsk)
+      || animated.lower.some(row => row.cls === "ask-row" || row.price > bestBid);
+    const layout = crossed ? normalRows : animated;
     upper = layout.upper;
     lower = layout.lower;
-    rangeNote = layout.outsideAsk != null
-      ? ` · ask ${formatPrice(layout.outsideAsk)} ↑`
-      : layout.outsideBid != null ? ` · bid ${formatPrice(layout.outsideBid)} ↓` : "";
+    rangeNote = format => layout.outsideAsk != null
+      ? ` · ask ${marketPrice(instrument, layout.outsideAsk, format)} ↑`
+      : layout.outsideBid != null ? ` · bid ${marketPrice(instrument, layout.outsideBid, format)} ↓` : "";
   }
 
-  const shownPrices = new Set([...upper, ...spreadTicks, ...lower].map(level => formatPrice(level.price)));
+  const shownPrices = new Set([...upper, ...lower].map(level => formatPrice(level.price)));
   const spreadTrades = spreadTradesForBook(book);
   const spreadFills = fills.filter(level => insideSpread(Number(level.price)) && !shownPrices.has(formatPrice(level.price)));
-  const levels = [...upper, ...spreadTicks, ...lower];
-  const hasOrders = orderLevels.size > 0;
+  const levels = [...upper, ...lower];
+  const hasOrders = contiguousTicks || orderLevels.size > 0;
   const qtyFractionDigits = maxFractionDigits(levels, level => formatQuantity(level.quantity));
-  const priceFractionDigits = maxFractionDigits(levels, level => formatPrice(level.price));
-  const priceCharacters = Math.max(1, ...levels.map(level => formatPrice(level.price).split(".")[0].length))
+  const priceFractionDigits = maxFractionDigits(levels, level => marketPrice(instrument, level.price));
+  const priceCharacters = Math.max(1, ...levels.map(level => marketPrice(instrument, level.price).split(".")[0].length))
     + (priceFractionDigits ? priceFractionDigits + 1 : 0);
   const orderFractionDigits = maxFractionDigits(orderLevelQuantities(orderLevels), value => formatQuantity(value));
   const maxQty = Math.max(1, ...levels.map(l => l.quantity || 0));
@@ -2009,7 +2755,7 @@ function renderBookRows(book, orderLevels, instrument = null, { contiguousTicks 
       : Number(level.price) > bestAsk ? "ghost-ask"
       : Number(level.price) < bestBid ? "ghost-bid" : "";
     return renderLevel({...level, priceSide}, maxQty, qtyFractionDigits, priceFractionDigits,
-      orderFractionDigits, orderLevels, hasOrders, tradeLevels);
+      orderFractionDigits, orderLevels, hasOrders, tradeLevels, instrument);
   };
   // Share one center row so trades in the spread do not increase ladder height.
   // Span the mid label across unused trailing columns so the mid price is not
@@ -2017,10 +2763,11 @@ function renderBookRows(book, orderLevels, instrument = null, { contiguousTicks 
   const hasSpreadFills = hasOrders && spreadFills.length > 0;
   const totalCols = hasOrders ? 5 : 4;
   const midLabelColspan = spreadTrades ? 2 : hasSpreadFills ? 3 : totalCols;
-  const spreadRow = omitSpreadRow
-    ? spreadTicks.map(row).join("")
-    : `<tr class="spread-row mid-row" title="Trades and fills inside the spread">
-    <td colspan="${midLabelColspan}" class="mid-label" title="${escapeHtml(midLabel(book) + rangeNote)}"><span class="mid-label-text">${midLabel(book)}${escapeHtml(rangeNote)}</span></td>
+  const centerLabel = format => contiguousTicks
+    ? `mid ${book.valid !== false && bestAsk >= bestBid && bestBid > 0 ? marketPrice(instrument, (bestAsk + bestBid) / 2, format) + " USDT" : "—"}`
+    : midLabel(book, format) + rangeNote(format);
+  const spreadRow = `<tr class="spread-row mid-row" title="Trades and fills inside the spread">
+    <td colspan="${midLabelColspan}" class="mid-label" title="${escapeHtml(centerLabel())}"><span class="mid-label-text">${escapeHtml(centerLabel())}</span></td>
     ${spreadTrades ? `<td class="trades">${renderTradeLevel(spreadTrades)}</td>` : ""}
     ${hasOrders && (spreadTrades || hasSpreadFills) ? `<td class="orders">${spreadFills.map(level => renderOrderLevel(level, orderFractionDigits)).join("")}</td>` : ""}
     ${spreadTrades || hasSpreadFills ? `<td class="depth"></td>` : ""}
@@ -2029,7 +2776,7 @@ function renderBookRows(book, orderLevels, instrument = null, { contiguousTicks 
   const upperSpacers = spacerRow.repeat(Math.max(0, depth - upper.length));
   const lowerSpacers = spacerRow.repeat(Math.max(0, depth - lower.length));
   return `<div class="book-scroll"><table class="book-table${hasOrders ? " has-orders" : ""}" style="--price-stack-width:${priceCharacters}ch">
-    <thead><tr><th class="price">Price</th><th class="qty">Qty</th><th class="trades" title="Market trades at each price in the last ${TRADE_FADE_MS / 1000} seconds, buys in blue and sells in orange; each trade adds to its side's total and restarts its fade, and a trade on the other side replaces it. Trades inside the spread share the midpoint row.">Trades</th>${hasOrders ? `<th class="orders">Orders</th>` : ""}<th class="depth">Depth</th></tr></thead>
+    <thead><tr><th class="price" title="Price in USDT">USDT</th><th class="qty">Qty</th><th class="trades" title="Market trades at each price in the last ${TRADE_FADE_MS / 1000} seconds, buys in blue and sells in orange; each trade adds to its side's total and restarts its fade, and a trade on the other side replaces it. Trades inside the spread share the midpoint row.">Trades</th>${hasOrders ? `<th class="orders">Orders</th>` : ""}<th class="depth">Depth</th></tr></thead>
     <tbody>
       ${upperSpacers}${upper.map(row).join("")}
       ${spreadRow}
@@ -2076,13 +2823,14 @@ function ladderRows(asks, bids, depth, fadingPrices) {
   return {upper: upper.slice(-depth), lower: lower.slice(0, depth)};
 }
 
-function renderLevel(level, maxQty, qtyFractionDigits, priceFractionDigits, orderFractionDigits, orderLevels, hasOrders, tradeLevels) {
+function renderLevel(level, maxQty, qtyFractionDigits, priceFractionDigits, orderFractionDigits, orderLevels, hasOrders, tradeLevels, instrument) {
   const width = level.quantity > 0 ? Math.max(2, Math.min(100, (Number(level.quantity) / maxQty) * 100)) : 0;
   // Trades and orders show at their price whichever side holds it now.
   const orders = ["buy", "sell"].map(side => orderLevels.get(orderKey(side, level.price))).filter(Boolean);
   const trade = tradeLevels.get(formatPrice(level.price));
+  const price = asUsdt(level.price, quoteAsset(instrument));
   return `<tr class="${level.cls}" data-price="${escapeHtml(String(level.price))}">
-    <td class="price${level.priceSide ? ` ${level.priceSide}` : ""}"><span class="price-stack"><span class="price-stack-value">${renderAlignedNumber(formatPrice(level.price), priceFractionDigits)}</span></span></td>
+    <td class="price${level.priceSide ? ` ${level.priceSide}` : ""}"${price == null ? "" : ` title="${escapeHtml(formatPrice(price))} USDT"`}><span class="price-stack"><span class="price-stack-value">${renderAlignedNumber(formatPrice(price) || "—", priceFractionDigits)}</span></span></td>
     <td class="qty${level.stale ? " remembered-qty" : ""}"${level.stale ? ' title="Last known quantity; outside the current update range"' : ""}>${level.cls.startsWith("emptied-row") ? "" : renderAlignedNumber(formatQuantity(level.quantity), qtyFractionDigits)}</td>
     <td class="trades">${trade ? renderTradeLevel(trade) : ""}</td>
     ${hasOrders ? `<td class="orders">${orders.map(order => renderOrderLevel(order, orderFractionDigits)).join("")}</td>` : ""}
@@ -2259,15 +3007,17 @@ function orderKey(side, price) {
   return `${side}|${formatPrice(price)}`;
 }
 
-function midLabel(book) {
+function midLabel(book, format = formatPrice) {
   const parts = [];
-  if (book.mid != null) parts.push(`mid ${formatPrice(book.mid)}`);
+  if (book.mid != null) parts.push(`mid ${marketPrice(book.instrument, book.mid, format)} USDT`);
   if (book.spread_bps != null) parts.push(`${formatNumber(book.spread_bps, 2)} bps`);
-  return escapeHtml(parts.join(" · ") || "spread");
+  return parts.join(" · ") || "spread";
 }
 
+const marketPriceFormatter = new Intl.NumberFormat("en-US", {useGrouping: false, maximumSignificantDigits: 15});
+
 function formatPrice(value) {
-  return formatNumber(value, priceDecimals(value));
+  return value == null || !Number.isFinite(Number(value)) ? "" : marketPriceFormatter.format(Number(value));
 }
 
 function formatQuantity(value) {
@@ -2279,15 +3029,15 @@ function formatMaybeNumber(value) {
   return formatNumber(value, quantityDecimals(value));
 }
 
+function formatDisplayAmount(value) {
+  if (value == null) return "";
+  const label = formatNumber(value, 2);
+  return label === "-0" ? "0" : label;
+}
+
 function formatInteger(value) {
   if (value == null || !Number.isFinite(Number(value))) return "";
   return String(Math.trunc(Number(value)));
-}
-
-/// To the nearest integer, where `formatInteger` truncates.
-function formatRounded(value) {
-  if (value == null || !Number.isFinite(Number(value))) return "";
-  return String(Math.round(Number(value)));
 }
 
 function formatDuration(ms) {
@@ -2321,13 +3071,6 @@ function renderAlignedNumber(formatted, fractionDigits) {
   }
   const dotClass = fraction ? "number-dot" : "number-dot number-placeholder";
   return `<span class="number number-decimal" style="--fraction-ch:${fractionDigits}ch"><span class="number-int">${escapeHtml(integer)}</span><span class="${dotClass}">.</span><span class="number-frac">${escapeHtml(fraction)}</span></span>`;
-}
-
-function priceDecimals(value) {
-  const abs = Math.abs(Number(value));
-  if (abs >= 1000) return 2;
-  if (abs >= 1) return 5;
-  return 8;
 }
 
 function quantityDecimals(value) {
@@ -2366,7 +3109,13 @@ function syncUrlParams() {
   if (levels) {
     url.searchParams.set(URL_PARAM_LEVELS, String(levels));
   }
+  if (bookRefresh.value === "0") url.searchParams.delete("book-refresh");
+  else url.searchParams.set("book-refresh", bookRefresh.value);
   url.searchParams.delete("tab");
+  url.searchParams.delete("details");
+  for (const id of strategyDetailsOpen) url.searchParams.append("details", id);
+  if (actorSort.key) url.searchParams.set("actor-sort", `${actorSort.descending ? "-" : ""}${actorSort.key}`);
+  else url.searchParams.delete("actor-sort");
   if (els.strategiesPanel.open) url.searchParams.delete(URL_PARAM_STRATEGIES);
   else url.searchParams.set(URL_PARAM_STRATEGIES, "collapsed");
   if (logStrategyId) {
@@ -2392,6 +3141,10 @@ function syncUrlParams() {
   }
   if (marketView === "grid" || marketView === "both") url.searchParams.set(URL_PARAM_VIEW, marketView);
   else url.searchParams.delete(URL_PARAM_VIEW);
+  url.searchParams.delete("price-size");
+  for (const [instrument, size] of priceChartSizes) {
+    if (size !== "medium" && ladders.has(instrument)) url.searchParams.append("price-size", instrument + ":" + size);
+  }
   const winKey = Object.entries(MARKET_WINDOWS).find(([, ms]) => ms === marketWindowMs)?.[0];
   if (winKey && winKey !== "5m") url.searchParams.set(URL_PARAM_WINDOW, winKey);
   else url.searchParams.delete(URL_PARAM_WINDOW);
@@ -2405,6 +3158,44 @@ function syncUrlParams() {
     window.history.replaceState(null, "", url);
   }
 }
+
+const saveLayoutButton = document.getElementById("save-layout");
+saveLayoutButton.addEventListener("click", async () => {
+  syncUrlParams();
+  const current = new URLSearchParams(window.location.search);
+  const layout = new URLSearchParams();
+  for (const name of ["book-refresh", URL_PARAM_LEVELS, URL_PARAM_MARKETS, URL_PARAM_STRATEGIES,
+    URL_PARAM_LOG, URL_PARAM_CHART, URL_PARAM_SORT, URL_PARAM_VIEW,
+    URL_PARAM_WINDOW, URL_PARAM_EXPANDED, URL_PARAM_ORDERS, "price-size", "strats", "details", "actor-sort",
+    ...window.StrategyFilters.keys]) {
+    for (const value of current.getAll(name)) layout.append(name, value);
+  }
+  layout.set("theme", document.documentElement.dataset.theme);
+  if (!marketsPanel.open) layout.set("ladders", "collapsed");
+  if (preferredStrategyHeight) layout.set("strategy-height", String(Math.round(preferredStrategyHeight)));
+  for (const [instrument, step] of manualLadderDensity) {
+    if (ladders.has(instrument)) layout.append("density", `${instrument}:${step}`);
+  }
+  if (els.logErrorsOnly.checked) layout.set("log-errors", "1");
+  const status = document.getElementById("header-action-status");
+  status.textContent = "Saving layout…";
+  saveLayoutButton.disabled = true;
+  try {
+    const response = await fetch("/layout", {
+      method: "POST",
+      headers: { "X-Live-Viewer-Layout-Write": "1" },
+      body: layout.toString(),
+    });
+    if (response.status === 204) {
+      window.history.replaceState(null, "", "?" + layout.toString());
+      status.textContent = "Layout saved to account";
+    } else status.textContent = `Could not save layout (HTTP ${response.status})`;
+  } catch (_) {
+    status.textContent = "Could not save layout";
+  } finally {
+    saveLayoutButton.disabled = false;
+  }
+});
 
 function urlHasParam(name) {
   return new URLSearchParams(window.location.search).has(name);
@@ -2423,12 +3214,16 @@ function escapeHtml(value) {
 let events;
 let subscribedLadders;
 function syncLadderSubscriptions() {
-  const selection = Array.from(ladders).sort().join(",");
+  const requested = new Set(ladders);
+  for (const instrument of feeds.keys()) {
+    if (/^[^.]+\.(USDTUSD|USDCUSDT|AUSDUSDT|MONUSDT)$/.test(instrument)) requested.add(instrument);
+  }
+  const selection = Array.from(requested).sort().join(",");
   if (selection === subscribedLadders) return;
   subscribedLadders = selection;
   if (events) events.close();
   for (const instrument of books.keys()) {
-    if (!ladders.has(instrument)) books.delete(instrument);
+    if (!requested.has(instrument)) books.delete(instrument);
   }
   const path = `/events?instruments=${encodeURIComponent(selection)}`;
   events = new EventSource(path);

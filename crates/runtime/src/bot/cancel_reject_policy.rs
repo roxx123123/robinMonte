@@ -2,16 +2,18 @@ use monte_core::InternalOrderId;
 use monte_core::clock::instant_now;
 use monte_execution::{OrderEvent, RejectReason};
 use monte_strategy::StrategyEngineOrderEventCycle;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 /// How long an order may wait in `PendingFill` before its fill is treated as
 /// missed. A picked-off order's fill arrives once market data catches up;
 /// KURU2's feed has lagged receipts by 16 s.
 const FILL_UNCONFIRMED_SHUTDOWN: Duration = Duration::from_secs(60);
+const FAILED_CANCEL_SHUTDOWN_ORDERS: usize = 3;
+const FAILED_CANCEL_STOP_ORDERS: usize = 6;
 
-/// Escalate an order whose cancel keeps being rejected: graceful shutdown at 3
-/// rejects, an immediate stop at 6. Batch rollbacks do not count, and neither
+/// Escalate unresolved cancel failures: graceful shutdown at 3 different
+/// orders, an immediate stop at 6. Batch rollbacks do not count, and neither
 /// do rejects because the order already filled: it was picked off, waits in
 /// `PendingFill`, and its fill is on the way. If it is still waiting 60 s
 /// after that reject, the fill was missed and the position is wrong: graceful
@@ -20,21 +22,27 @@ const FILL_UNCONFIRMED_SHUTDOWN: Duration = Duration::from_secs(60);
 /// the venue keeps refusing them.
 #[derive(Default)]
 pub(in crate::bot) struct CancelRejectPolicy {
-    pub(in crate::bot) counts: BTreeMap<InternalOrderId, usize>,
+    pub(in crate::bot) failed_orders: BTreeSet<InternalOrderId>,
     /// When each order was refused as already filled, until it leaves
     /// `PendingFill`.
     filled_unconfirmed_since: BTreeMap<InternalOrderId, Instant>,
     shutdown_reason: Option<String>,
-    stop_internal_order_id: Option<InternalOrderId>,
 }
 
 impl CancelRejectPolicy {
-    pub(in crate::bot) fn record_cycles(&mut self, cycles: &[StrategyEngineOrderEventCycle]) {
+    pub(in crate::bot) fn record_cycles(
+        &mut self,
+        cycles: &[StrategyEngineOrderEventCycle],
+        is_open: impl Fn(&InternalOrderId) -> bool,
+    ) {
         for cycle in cycles {
             if let Some(event) = cycle.applied_order_event.as_ref() {
                 self.record_applied_order_event(event);
             }
         }
+        // The manager has applied the whole batch. A cancel ack, expiry or
+        // full fill can resolve a failure before the loop checks the policy.
+        self.failed_orders.retain(is_open);
     }
 
     pub(in crate::bot) fn record_applied_order_event(&mut self, event: &OrderEvent) {
@@ -48,6 +56,7 @@ impl CancelRejectPolicy {
                 reason: RejectReason::OrderAlreadyFilled,
                 ..
             } => {
+                self.failed_orders.remove(internal_order_id);
                 self.filled_unconfirmed_since
                     .entry(internal_order_id.clone())
                     .or_insert_with(instant_now);
@@ -55,33 +64,7 @@ impl CancelRejectPolicy {
             OrderEvent::CancelRejected {
                 internal_order_id, ..
             } => {
-                let count = self.counts.entry(internal_order_id.clone()).or_default();
-                *count += 1;
-                if *count == 3 && self.shutdown_reason.is_none() {
-                    eprintln!(
-                        "live cancel rejected 3 times for {internal_order_id}; requesting graceful shutdown"
-                    );
-                    self.shutdown_reason = Some(format!(
-                        "cancel_rejected_threshold internal_order_id={internal_order_id} rejects=3"
-                    ));
-                }
-                if *count >= 6 && self.stop_internal_order_id.is_none() {
-                    eprintln!(
-                        "live cancel rejected 6 times for {internal_order_id}; stopping immediately"
-                    );
-                    self.stop_internal_order_id = Some(internal_order_id.clone());
-                }
-            }
-            OrderEvent::CancelAccepted {
-                internal_order_id, ..
-            }
-            | OrderEvent::Expired {
-                internal_order_id, ..
-            }
-            | OrderEvent::Rejected {
-                internal_order_id, ..
-            } => {
-                self.counts.remove(internal_order_id);
+                self.failed_orders.insert(internal_order_id.clone());
             }
             _ => {}
         }
@@ -119,17 +102,16 @@ impl CancelRejectPolicy {
     }
 
     pub(in crate::bot) fn take_shutdown_reason(&mut self) -> Option<String> {
-        self.shutdown_reason.take()
+        self.shutdown_reason.take().or_else(|| {
+            let orders = self.failed_orders.len();
+            (orders >= FAILED_CANCEL_SHUTDOWN_ORDERS)
+                .then(|| format!("cancel_rejected_threshold orders={orders}"))
+        })
     }
 
     pub(in crate::bot) fn stop_reason(&self) -> Option<String> {
-        self.stop_internal_order_id
-            .as_ref()
-            .map(|internal_order_id| {
-                format!(
-                    "cancel_rejected_limit internal_order_id={} rejects=6",
-                    internal_order_id
-                )
-            })
+        let orders = self.failed_orders.len();
+        (orders >= FAILED_CANCEL_STOP_ORDERS)
+            .then(|| format!("cancel_rejected_limit orders={orders}"))
     }
 }

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 /// The instrument the strategy trades. Its venue's book arrives as whole
 /// snapshots, as the simulated market publishes it, and the venue has a
-/// native modify, so every `price_change_mode` trades it.
+/// native amend, so every `price_change_mode` trades it.
 pub(super) const TRADED: &str = "HYPERLIQUID.MONUSDCP";
 /// The reference instrument a valuation may read.
 pub(super) const REFERENCE: &str = "COINBASE.MONUSD";
@@ -216,7 +216,7 @@ impl Plan {
             "cancel_then_submit",
             "cancel_and_submit",
             "submit_then_cancel",
-            "modify",
+            "amend",
         ]);
         // Up to `count` times in the run, about a third of the time.
         let times = |path: &str, count: u64| -> Vec<u64> {

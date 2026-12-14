@@ -517,13 +517,13 @@
       <div class="toolbar-spacer" aria-hidden="true"></div>
       <input id="startInput" type="hidden"><input id="endInput" type="hidden">
       <div class="date-picker">
-        <div class="date-picker-heading"><span id="calendarLabel" aria-live="polite">Past 60 days · UTC</span><div class="range-controls" id="rangeControls">
+        <div class="date-picker-heading"><span id="calendarLabel" aria-live="polite">Past 60 days · UTC+8</span><div class="range-controls" id="rangeControls">
           <span class="range-date-control"><span>Start date: <span id="startDateLabel" aria-live="polite"></span></span><button type="button" data-bound="start" data-step="-1" aria-label="Start date minus one day">−</button><button type="button" data-bound="start" data-step="1" aria-label="Start date plus one day">+</button></span>
           <span class="range-date-control"><span>End date: <span id="endDateLabel" aria-live="polite"></span></span><button type="button" data-bound="end" data-step="-1" aria-label="End date minus one day">−</button><button type="button" data-bound="end" data-step="1" aria-label="End date plus one day">+</button></span>
         </div></div>
         <div class="calendar-navigation">
           <button type="button" id="calendarEarlier" aria-label="Show 15 days earlier" title="Show 15 days earlier"></button>
-          <div id="dateSquares" class="date-squares" role="group" aria-label="Select a UTC date range"></div>
+          <div id="dateSquares" class="date-squares" role="group" aria-label="Select a UTC+8 date range"></div>
           <button type="button" id="calendarLater" aria-label="Show 15 days later" title="Show 15 days later"></button>
         </div>
       </div>
@@ -681,12 +681,12 @@
     }
 
     function setDefaultDateRange() {
-      const yesterday = addUtcDays(todayDateString(), -1);
+      const yesterday = addCalendarDays(todayDateString(), -1);
       commitDateRange(yesterday, yesterday, "range");
     }
 
     function todayDateString() {
-      return new Date().toISOString().slice(0, 10);
+      return new Date(Date.now() + dayMs / 3).toISOString().slice(0, 10);
     }
 
     function dateToMs(value) {
@@ -699,7 +699,7 @@
       return new Date(ms).toISOString().slice(0, 10);
     }
 
-    function addUtcDays(value, days) {
+    function addCalendarDays(value, days) {
       const ms = dateToMs(value);
       return Number.isFinite(ms) ? dateFromMs(ms + days * dayMs) : "";
     }
@@ -707,14 +707,14 @@
     function inputToIso(value) {
       const trimmed = String(value || "").trim();
       if (!trimmed || /(?:Z|[+-]\d{2}:\d{2})$/i.test(trimmed)) return trimmed;
-      return `${trimmed.length === 16 ? `${trimmed}:00` : trimmed}Z`;
+      return `${trimmed.length === 16 ? `${trimmed}:00` : trimmed}+08:00`;
     }
 
     function restoreDateInput(value) {
       const trimmed = String(value || "").trim();
       if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
       const date = new Date(inputToIso(trimmed));
-      return Number.isFinite(date.getTime()) ? date.toISOString().slice(0, 10) : "";
+      return Number.isFinite(date.getTime()) ? new Date(date.getTime() + dayMs / 3).toISOString().slice(0, 10) : "";
     }
 
     function commitDateRange(startDate, endDate, changedField) {
@@ -737,9 +737,9 @@
       rangeNotice = "";
       if ((dateToMs(end) - dateToMs(start)) / dayMs + 1 > maxRangeDays) {
         if (changedField === "end") {
-          start = addUtcDays(end, 1 - maxRangeDays);
+          start = addCalendarDays(end, 1 - maxRangeDays);
         } else {
-          end = addUtcDays(start, maxRangeDays - 1);
+          end = addCalendarDays(start, maxRangeDays - 1);
         }
         rangeNotice = `Ranges are limited to ${maxRangeDays} days; showing ${start} – ${end}.`;
       }
@@ -751,14 +751,14 @@
     }
 
     function shiftDate(field, days) {
-      const start = field === "start" ? addUtcDays(els.start.value, days) : els.start.value;
-      const end = field === "end" ? addUtcDays(els.end.value, days) : els.end.value;
+      const start = field === "start" ? addCalendarDays(els.start.value, days) : els.start.value;
+      const end = field === "end" ? addCalendarDays(els.end.value, days) : els.end.value;
       return commitDateRange(start, end, field);
     }
 
     function shiftRange(days) {
       if (days > 0 && dateToMs(els.end.value) >= dateToMs(todayDateString())) return false;
-      return commitDateRange(addUtcDays(els.start.value, days), addUtcDays(els.end.value, days), "range");
+      return commitDateRange(addCalendarDays(els.start.value, days), addCalendarDays(els.end.value, days), "range");
     }
 
     function updateDateControls() {
@@ -789,7 +789,7 @@
       const todayMs = dateToMs(todayDateString());
       let message = "";
       if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) {
-        message = "Enter valid UTC dates.";
+        message = "Enter valid UTC+8 dates.";
       } else if (endMs > todayMs) {
         message = "End date cannot be after today.";
       } else if (startMs > endMs) {
@@ -801,15 +801,15 @@
 
     function selectedRequestWindow() {
       if (!validateDateRange()) return null;
-      const start = `${els.start.value}T00:00:00Z`;
+      const start = `${els.start.value}T00:00:00+08:00`;
       const end = els.end.value === todayDateString()
         ? new Date().toISOString()
-        : `${addUtcDays(els.end.value, 1)}T00:00:00Z`;
+        : `${addCalendarDays(els.end.value, 1)}T00:00:00+08:00`;
       return { start, end };
     }
 
     function setLoading(loading) {
-      els.status.textContent = loading ? "loading" : `updated ${new Date().toISOString().slice(11, 19)}Z`;
+      els.status.textContent = loading ? "loading" : `updated ${new Date(Date.now() + dayMs / 3).toISOString().slice(11, 19)} UTC+8`;
     }
 
     let coverageRequest = 0;
@@ -943,7 +943,7 @@
                 <th>Segments</th>
                 <th>Data</th>
                 <th>Covered</th>
-                <th style="text-align: left">Daily coverage · UTC</th>
+                <th style="text-align: left">Daily coverage · UTC+8</th>
               </tr>
             </thead>
             <tbody>${rows}</tbody>
@@ -962,10 +962,10 @@
           <td>${nf.format(instrument.file_count)}</td>
           <td>${humanBytes(instrument.data_size_bytes)}</td>
           <td>${humanDuration(instrument.covered_ns)}</td>
-          <td><div class="daily-grid" aria-label="${esc(instrument.id)} daily UTC coverage">
+          <td><div class="daily-grid" aria-label="${esc(instrument.id)} daily UTC+8 coverage">
             ${(coverageData.daily_dates || []).map((date, index) => {
               const value = Math.max(0, Math.min(100, instrument.daily_coverage?.[index] || 0));
-              const label = `${date} UTC: ${pct.format(value)}% covered within the selected range`;
+              const label = `${date} UTC+8: ${pct.format(value)}% covered within the selected range`;
               const month = new Date(`${date}T00:00:00Z`).toLocaleDateString("en", { month: "short", timeZone: "UTC" });
               const dayLabel = `<span>${month}</span><span>${date.slice(-2)}</span>`;
               return `<div class="coverage-day" tabindex="0" role="img" aria-label="${esc(label)}" title="${esc(label)}" style="--fill:${value}%"><span aria-hidden="true">${dayLabel}</span></div>`;
@@ -1004,7 +1004,8 @@
     }
 
     function fmtIso(value) {
-      return String(value || "").replace(/\.\d{3}Z$/, "Z").replace("T", " ");
+      const ms = Date.parse(value);
+      return Number.isFinite(ms) ? new Date(ms + dayMs / 3).toISOString().slice(0, 19).replace("T", " ") + " UTC+8" : "";
     }
 
     function datePart(value) {
@@ -1044,12 +1045,12 @@
     }, true);
 
     function renderDateSquares() {
-      document.getElementById("calendarLabel").textContent = `${addUtcDays(calendarEnd, -59)} – ${calendarEnd} · UTC`;
+      document.getElementById("calendarLabel").textContent = `${addCalendarDays(calendarEnd, -59)} – ${calendarEnd} · UTC+8`;
       dates.innerHTML = Array.from({ length: 60 }, (_, index) => {
-        const date = addUtcDays(calendarEnd, index - 59);
+        const date = addCalendarDays(calendarEnd, index - 59);
         const weekday = new Date(`${date}T00:00:00Z`).toLocaleDateString("en", { weekday: "short", timeZone: "UTC" });
         const month = new Date(`${date}T00:00:00Z`).toLocaleDateString("en", { month: "short", timeZone: "UTC" });
-        return `<button type="button" class="date-square${weekday === "Mon" ? " monday" : ""}" data-date="${date}" aria-label="${weekday}, ${date} UTC" title="${weekday}, ${date} UTC" aria-pressed="false"><span class="square-month">${month}</span><span>${date.slice(-2)}</span></button>`;
+        return `<button type="button" class="date-square${weekday === "Mon" ? " monday" : ""}" data-date="${date}" aria-label="${weekday}, ${date} UTC+8" title="${weekday}, ${date} UTC+8" aria-pressed="false"><span class="square-month">${month}</span><span>${date.slice(-2)}</span></button>`;
       }).join("");
       paintDateSquares();
     }
@@ -1070,13 +1071,13 @@
       document.getElementById("endDateLabel").textContent = pendingStart ? right : els.end.value;
       for (const button of document.querySelectorAll("[data-bound]")) {
         const bound = button.dataset.bound;
-        const date = addUtcDays(els[bound].value, Number(button.dataset.step));
+        const date = addCalendarDays(els[bound].value, Number(button.dataset.step));
         button.disabled = !date || date > todayDateString() || (bound === "start" ? date > els.end.value : date < els.start.value);
       }
     }
     for (const [id, days] of [["calendarEarlier", -15], ["calendarLater", 15]]) {
       document.getElementById(id).addEventListener("click", () => {
-        calendarEnd = addUtcDays(calendarEnd, days);
+        calendarEnd = addCalendarDays(calendarEnd, days);
         renderDateSquares();
       });
     }

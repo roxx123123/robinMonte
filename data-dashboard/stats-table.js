@@ -1,4 +1,4 @@
-// Aggregate available hourly rows into UTC days without changing the source rows.
+// Aggregate available hourly rows into UTC+8 days without changing the source rows.
 function dailyStatsRows(rows) {
   const sumFields = ['trade_count', 'base_volume', 'notional', 'buy_notional',
     'sell_notional', 'packet_count', 'update_count'];

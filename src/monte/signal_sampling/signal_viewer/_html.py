@@ -1612,8 +1612,8 @@ function updateUrl(frame) {{
 }}
 
 function frameTimestamp(frame) {{
-  if (frame.timestamp_ns === null || frame.timestamp_ns === undefined) return frame.timestamp;
-  return `${{frame.timestamp_ns}} [${{frame.timestamp}}]`;
+  if (frame.timestamp_ns === null || frame.timestamp_ns === undefined) return readableTimelineTimestamp(frame);
+  return `${{frame.timestamp_ns}} [${{readableTimelineTimestamp(frame)}}]`;
 }}
 
 function finiteNumber(value) {{
@@ -2763,12 +2763,13 @@ function timelinePointCircles(sample, sampleIndex, range, radius = 3.5) {{
 function readableTimelineTimestamp(sample) {{
   const raw = String(sample?.timestamp || "");
   if (!raw) return "";
-  const normalized = raw.replace(/\\.(\\d{{3}})\\d+Z$/, ".$1Z");
-  const parsed = new Date(normalized);
-  if (!Number.isNaN(parsed.getTime())) {{
-    return parsed.toISOString().replace("T", " ").replace(".000Z", " UTC");
+  const parsed = Date.parse(raw);
+  if (Number.isFinite(parsed)) {{
+    const fraction = raw.match(/:(?:\\d{{2}})\\.(\\d+)(?:Z|[+-]\\d{{2}}:\\d{{2}})$/)?.[1];
+    const wall = new Date(parsed + 8 * 3600000).toISOString().slice(0, 19).replace("T", " ");
+    return wall + (fraction ? "." + fraction : "") + " UTC+8";
   }}
-  return raw.replace("T", " ").replace("Z", " UTC");
+  return raw;
 }}
 
 function timelineTargetText(sample) {{
@@ -3280,8 +3281,7 @@ function renderMarketUpdatesTimestamp(frame, updates) {{
   const target = $("market-updates-timestamp");
   if (!target) return;
   const timestampFrame = updates.length ? updates[0].frame : frame;
-  const iso = timestampFrame?.timestamp || "";
-  const timeOnly = iso.includes("T") ? iso.split("T")[1] : frameTimestamp(timestampFrame);
+  const timeOnly = readableTimelineTimestamp(timestampFrame).slice(11);
   target.textContent = timeOnly;
   target.title = frameTimestamp(timestampFrame);
 }}

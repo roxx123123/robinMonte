@@ -3,7 +3,8 @@ from __future__ import annotations
 import argparse
 import csv
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
+from monte.project_time import PROJECT_TIMEZONE
 import json
 import logging
 from pathlib import Path
@@ -898,7 +899,7 @@ def _path_matches_date(path: Path, date: str) -> bool:
 
 def _file_mtime_iso(path: Path) -> str:
     return (
-        datetime.fromtimestamp(path.stat().st_mtime, timezone.utc)
+        datetime.fromtimestamp(path.stat().st_mtime, PROJECT_TIMEZONE)
         .isoformat()
         .replace("+00:00", "Z")
     )

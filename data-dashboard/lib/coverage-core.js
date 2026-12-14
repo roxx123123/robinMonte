@@ -32,6 +32,8 @@ const DAY_NS = 86_400_000_000_000;
 // The API is public. The page's date grid shows 60 days; a request may span
 // a quarter, so a range picked across grid pages still loads.
 const MAX_RANGE_DAYS = 92;
+const OFFSET_NS = DAY_NS / 3;
+const projectDayStart = ns => Math.floor((ns + OFFSET_NS) / DAY_NS) * DAY_NS - OFFSET_NS;
 // A summary merges each stream's contiguous segments into periods in the
 // database, so its rows grow with gaps in recording, not with days. A range
 // with more periods than this is refused rather than cut short.
@@ -85,7 +87,7 @@ async function handleCoverageRequest(req, res) {
   const requestUrl = new URL(req.url || "/", `https://${req.headers.host || "localhost"}`);
   const hasStart = requestUrl.searchParams.has("start");
   const hasEnd = requestUrl.searchParams.has("end");
-  const todayStartNs = Date.parse(`${new Date().toISOString().slice(0, 10)}T00:00:00Z`) * 1_000_000;
+  const todayStartNs = projectDayStart(Date.now() * 1_000_000);
   const defaultEndNs = hasStart ? Date.now() * 1_000_000 : todayStartNs;
   const endNs = hasEnd
     ? parseIsoToNs(requestUrl.searchParams.get("end"))
@@ -138,7 +140,7 @@ function instrumentFamily(rawId) {
 function dailyCoverage(periods, startNs, endNs) {
   const values = [];
   let index = 0;
-  for (let day = Math.floor(startNs / DAY_NS) * DAY_NS; day < endNs; day += DAY_NS) {
+  for (let day = projectDayStart(startNs); day < endNs; day += DAY_NS) {
     const start = Math.max(day, startNs), end = Math.min(day + DAY_NS, endNs);
     while (index < periods.length && periods[index].end_ns <= start) index++;
     let covered = 0;
@@ -176,8 +178,8 @@ function summarizeCoverage(coverage, families = null) {
     })),
   }));
   const daily_dates = [];
-  for (let day = Math.floor(coverage.start_ns / DAY_NS) * DAY_NS; day < coverage.end_ns; day += DAY_NS) {
-    daily_dates.push(nsToIso(day).slice(0, 10));
+  for (let day = projectDayStart(coverage.start_ns); day < coverage.end_ns; day += DAY_NS) {
+    daily_dates.push(nsToIso(day + OFFSET_NS).slice(0, 10));
   }
   return { ...coverage, ...totals, daily_dates, exchange_count: exchanges.length, exchanges };
 }
@@ -897,7 +899,7 @@ function nsToIso(ns) {
 function manifestKeyOverlapsRange(key, startNs, endNs) {
   const match = String(key).match(/(\d{4}-\d{2}-\d{2})\/manifest\.json$/);
   if (!match) return false;
-  const dayStartNs = Date.parse(`${match[1]}T00:00:00Z`) * 1_000_000;
+  const dayStartNs = Date.parse(`${match[1]}T00:00:00+08:00`) * 1_000_000;
   if (!Number.isFinite(dayStartNs)) return false;
   const dayEndNs = dayStartNs + DAY_NS;
   return dayStartNs < endNs && dayEndNs > startNs;

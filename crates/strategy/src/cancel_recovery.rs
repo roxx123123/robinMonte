@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 /// Cancel orders left live by atomic cancel/replace rollbacks before requoting.
 ///
-/// The old order of a failed modify is left alone: the strategy asked to move
+/// The old order of a failed amend is left alone: the strategy asked to move
 /// it, not to remove it, so its actor decides again whether to keep it.
 #[derive(Default)]
 pub(crate) struct CancelRecovery {
@@ -57,7 +57,7 @@ impl CancelRecovery {
                 OrderIntent::SubmitLimit {
                     instrument, side, ..
                 }
-                | OrderIntent::ModifyLimit {
+                | OrderIntent::AmendLimit {
                     instrument, side, ..
                 } => !orders
                     .iter()
@@ -69,11 +69,11 @@ impl CancelRecovery {
     }
 }
 
-/// Whether this rolled-back cancel is the parent's leg of a modify still
+/// Whether this rolled-back cancel is the parent's leg of an amend still
 /// waiting on the venue: a new order naming the parent was sent and has not
 /// been accepted, rejected, or withdrawn. A terminal order can stay in the
 /// order manager (a `Filled` one always does; others are pruned after a
-/// while), so a modify that already failed must not keep the parent out of
+/// while), so an amend that already failed must not keep the parent out of
 /// recovery when a later standalone cancel of it rolls back too.
 fn has_replace_in_flight(manager: &OrderManager, internal_order_id: &InternalOrderId) -> bool {
     manager.orders().values().any(|order| {

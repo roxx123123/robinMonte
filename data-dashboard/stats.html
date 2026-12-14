@@ -348,13 +348,13 @@
       <select id="instrumentSelect" hidden aria-label="Instrument"></select>
       <div class="instrument-picker" id="instrumentPicker"></div>
       <div class="date-picker">
-        <div class="date-picker-heading"><span id="calendarLabel" aria-live="polite">Past 60 days · UTC</span><div class="range-controls" id="rangeControls">
+        <div class="date-picker-heading"><span id="calendarLabel" aria-live="polite">Past 60 days · UTC+8</span><div class="range-controls" id="rangeControls">
           <span class="range-date-control"><span>Start date: <span id="startDateLabel" aria-live="polite"></span></span><button type="button" data-bound="start" data-step="-1" aria-label="Start date minus one day">−</button><button type="button" data-bound="start" data-step="1" aria-label="Start date plus one day">+</button></span>
           <span class="range-date-control"><span>End date: <span id="endDateLabel" aria-live="polite"></span></span><button type="button" data-bound="end" data-step="-1" aria-label="End date minus one day">−</button><button type="button" data-bound="end" data-step="1" aria-label="End date plus one day">+</button></span>
         </div></div>
         <div class="calendar-navigation">
           <button type="button" id="calendarEarlier" aria-label="Show 15 days earlier" title="Show 15 days earlier"></button>
-          <div id="dateSquares" class="date-squares" role="group" aria-label="Select a UTC date range"></div>
+          <div id="dateSquares" class="date-squares" role="group" aria-label="Select a UTC+8 date range"></div>
           <button type="button" id="calendarLater" aria-label="Show 15 days later" title="Show 15 days later"></button>
         </div>
       </div>
@@ -380,7 +380,7 @@
       <table>
         <thead>
           <tr>
-            <th>Date<br>(UTC)</th>
+            <th>Date<br>(UTC+8)</th>
             <th id="hourHeading">Hour</th>
             <th>Trades</th>
             <th>Base</th>
@@ -441,9 +441,9 @@
     // The longest range /api/hourly-stats serves (MAX_RANGE_DAYS in lib/hourly-stats-core.js).
     const maxRangeDays = 92;
     const rangeDays = (start, end) => (dateToMs(end) - dateToMs(start)) / dayMs + 1;
-    const todayDateString = () => new Date().toISOString().slice(0, 10);
+    const todayDateString = () => new Date(Date.now() + dayMs / 3).toISOString().slice(0, 10);
     const dateToMs = value => Date.parse(`${value}T00:00:00Z`);
-    const addUtcDays = (value, days) => new Date(dateToMs(value) + days * dayMs).toISOString().slice(0, 10);
+    const addCalendarDays = (value, days) => new Date(dateToMs(value) + days * dayMs).toISOString().slice(0, 10);
     const state = readUrlSelection();
     const enabledSpreadSizes = [true, true, true, true, true, true];
     let calendarEnd = todayDateString();
@@ -458,7 +458,7 @@
     function setLoading(loading) {
       datesLoading = loading;
       paintDateSquares();
-      els.status.textContent = loading ? "loading" : `updated ${new Date().toISOString().slice(11, 19)}Z`;
+      els.status.textContent = loading ? "loading" : `updated ${new Date(Date.now() + dayMs / 3).toISOString().slice(11, 19)} UTC+8`;
     }
 
     async function loadStats(next = {}, options = {}) {
@@ -499,8 +499,8 @@
       return {
         granularity: params.get("granularity") === "days" ? "days" : "hours",
         instrument: params.get("instrument") || "",
-        start: params.get("start") || params.get("date") || addUtcDays(todayDateString(), -1),
-        end: params.get("end") || params.get("date") || params.get("start") || addUtcDays(todayDateString(), -1),
+        start: params.get("start") || params.get("date") || addCalendarDays(todayDateString(), -1),
+        end: params.get("end") || params.get("date") || params.get("start") || addCalendarDays(todayDateString(), -1),
       };
     }
 
@@ -545,7 +545,7 @@
       state.end = data.selected_end;
       syncUrlSelection(options.urlMode || "replace");
       els.source.textContent = data.fallback_date
-        ? `No data in requested range; showing ${data.fallback_date} UTC` : "";
+        ? `No data in requested range; showing ${data.fallback_date} UTC+8` : "";
       els.source.hidden = !data.fallback_date;
       els.error.style.display = "none";
       setOptions(els.instrument, data.instruments || [], state.instrument);
@@ -708,12 +708,12 @@
       const today = todayDateString();
       if (calendarEnd > today) calendarEnd = today;
       els.calendarLater.disabled = calendarEnd >= today;
-      els.calendarLabel.textContent = `${addUtcDays(calendarEnd, -59)} – ${calendarEnd} · UTC`;
+      els.calendarLabel.textContent = `${addCalendarDays(calendarEnd, -59)} – ${calendarEnd} · UTC+8`;
       els.dates.innerHTML = Array.from({ length: 60 }, (_, index) => {
-        const date = addUtcDays(calendarEnd, index - 59);
+        const date = addCalendarDays(calendarEnd, index - 59);
         const weekday = new Date(`${date}T00:00:00Z`).toLocaleDateString("en", { weekday: "short", timeZone: "UTC" });
         const hasData = availableDates.has(date);
-        const label = `${weekday}, ${date} UTC${hasData ? "" : ": no data"}`;
+        const label = `${weekday}, ${date} UTC+8${hasData ? "" : ": no data"}`;
         return `<button type="button" class="date-square${weekday === "Mon" ? " monday" : ""}${hasData ? "" : " no-data"}" data-date="${date}" aria-label="${label}" title="${label}" aria-pressed="false"><span class="square-month">${new Date(`${date}T00:00:00Z`).toLocaleDateString("en", { month: "short", timeZone: "UTC" })}</span><span>${date.slice(-2)}</span></button>`;
       }).join("");
       paintDateSquares();
@@ -737,7 +737,7 @@
       els.endDateLabel.textContent = pendingStart ? right : state.end;
       for (const button of els.rangeControls.querySelectorAll("[data-bound]")) {
         const bound = button.dataset.bound;
-        const date = addUtcDays(state[bound], Number(button.dataset.step));
+        const date = addCalendarDays(state[bound], Number(button.dataset.step));
         // Only a move that lengthens the range is held to the API's limit,
         // so a longer range from a link can still be shortened.
         const lengthens = (bound === "start") === (Number(button.dataset.step) < 0);
@@ -750,14 +750,14 @@
       const button = event.target.closest("[data-bound]");
       if (!button || button.disabled) return;
       const bound = button.dataset.bound;
-      state[bound] = addUtcDays(state[bound], Number(button.dataset.step));
+      state[bound] = addCalendarDays(state[bound], Number(button.dataset.step));
       pendingStart = hoverDate = null;
       paintDateSquares();
       loadStats({ start: state.start, end: state.end }, { urlMode: "push" });
     });
 
     function shiftCalendar(days) {
-      const next = addUtcDays(calendarEnd, days);
+      const next = addCalendarDays(calendarEnd, days);
       calendarEnd = next > todayDateString() ? todayDateString() : next;
       hoverDate = null;
       renderDateSquares();
@@ -777,8 +777,8 @@
         let [start, end] = [pendingStart, date].sort();
         // Keep the date just picked and move the other within the API's limit.
         if (rangeDays(start, end) > maxRangeDays) {
-          if (date === end) start = addUtcDays(end, 1 - maxRangeDays);
-          else end = addUtcDays(start, maxRangeDays - 1);
+          if (date === end) start = addCalendarDays(end, 1 - maxRangeDays);
+          else end = addCalendarDays(start, maxRangeDays - 1);
         }
         pendingStart = hoverDate = null;
         state.start = start;

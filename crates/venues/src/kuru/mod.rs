@@ -2000,7 +2000,7 @@ impl<C: KuruExecutionClient> ExecutionVenue for KuruExecutionVenue<C> {
         self.client.cancel_order(request).map_err(client_error)
     }
 
-    /// Kuru has no modify: a replace goes out as its cancel and its submit,
+    /// Kuru has no amend: a replace goes out as its cancel and its submit,
     /// batched into one packed call when both can be.
     fn send_batch(&mut self, requests: &[OrderRequest]) -> Result<(), BatchSendError> {
         let mut sent_internal_order_ids = Vec::new();
@@ -2722,7 +2722,7 @@ mod tests {
 
         venue.send_batch(&[replace(Side::Sell, true)]).unwrap();
 
-        // Kuru has no modify: the parent's cancel and the new order go out in
+        // Kuru has no amend: the parent's cancel and the new order go out in
         // one atomic batch.
         let [KuruCall::BatchUpdate(cancels, submits)] = venue.client().calls.as_slice() else {
             panic!("expected one batch, got {:?}", venue.client().calls);

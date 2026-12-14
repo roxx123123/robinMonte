@@ -4,6 +4,94 @@
 use crate::Timestamp;
 use serde::{Deserialize, Serialize};
 
+/// Expected operator and lifecycle transitions into Stopped.
+pub fn expected_stop_reason(reason: &str) -> bool {
+    matches!(reason, "initial mode at startup" | "set by control command" | "shutdown requested" | "flat in ReducePosition")
+        || reason.starts_with("flat in ReducePosition: ")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QuoterControlsSnapshot {
+    pub half_spread_bps: f64,
+    #[serde(default)]
+    pub fair_mid_offset_bps: f64,
+    /// Maximum notional per order in the instrument's quote currency.
+    pub order_notional_limit: Option<f64>,
+    /// Maximum absolute position notional at the unshifted fair value, in the instrument’s quote currency.
+    pub max_position_notional: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tuning: Option<QuoterTuning>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_notional_settings: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notional_tuning: Option<QuoterNotionalTuning>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuoterSettings {
+    pub half_spread_bps: f64,
+    pub fair_mid_offset_bps: f64,
+    pub order_notional_limit: f64,
+    pub max_position_notional: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tuning: Option<QuoterNotionalTuning>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuoterNotionalTuning {
+    pub reprice_outward_bps: f64,
+    pub reprice_inward_bps: f64,
+    pub local: QuoterNotionalSkew,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub global: Option<QuoterGlobalNotionalSkew>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuoterNotionalSkew {
+    /// Full skew threshold at the unshifted fair value, in quote currency.
+    pub full_skew_notional: f64,
+    pub entry_skew_bps: f64,
+    pub exit_skew_bps: f64,
+    pub extra_entry_widen_bps: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuoterGlobalNotionalSkew {
+    pub skew: QuoterNotionalSkew,
+    pub max_position_notional: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuoterTuning {
+    pub quantity: f64,
+    pub prop_maintain: f64,
+    pub prop_improve: f64,
+    pub prop_skew_entry: f64,
+    pub prop_skew_exit: f64,
+    pub iterations_widen: f64,
+    /// The local iteration cap when the Quoter uses iteration-based limits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iterations_max: Option<f64>,
+    pub prop_skew_entry_widen: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub global: Option<QuoterGlobalSkew>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuoterGlobalSkew {
+    pub prop_skew_global_entry: f64,
+    pub prop_skew_global_exit: f64,
+    pub global_iterations_widen: f64,
+    pub global_iterations_max: f64,
+    pub prop_skew_global_entry_widen: f64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StrategyFeedSnapshot {
     pub instrument: String,
@@ -29,6 +117,24 @@ pub struct StrategyPositionSnapshot {
     pub starting_position: f64,
 }
 
+/// The prices and signed contributions to an order's price at submission.
+/// All contributions use the same denominator: the instrument's BBO midpoint.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QuoteBreakdown {
+    pub midpoint: f64,
+    pub fair_value: f64,
+    pub fair_value_bps: f64,
+    pub fair_mid_offset_bps: f64,
+    pub half_spread_bps: f64,
+    pub local_skew_bps: f64,
+    pub local_widen_bps: f64,
+    pub global_skew_bps: f64,
+    pub global_widen_bps: f64,
+    pub price_grid_bps: f64,
+    pub post_only_bps: f64,
+    pub ladder_bps: f64,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StrategyOrderSnapshot {
     pub internal_order_id: String,
@@ -46,6 +152,8 @@ pub struct StrategyOrderSnapshot {
     pub status: String,
     pub created_timestamp: Timestamp,
     pub updated_timestamp: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote_breakdown: Option<Box<QuoteBreakdown>>,
 }
 
 #[cfg(test)]
@@ -112,6 +220,7 @@ mod tests {
             status: "partially_filled".to_owned(),
             created_timestamp: 10,
             updated_timestamp: 20,
+            quote_breakdown: None,
         };
         assert_eq!(
             serde_json::from_str::<StrategyOrderSnapshot>(&serde_json::to_string(&order).unwrap())

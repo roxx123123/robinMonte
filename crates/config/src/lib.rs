@@ -232,6 +232,7 @@ pub enum VenueConfig {
     Coinbase(CoinbaseVenueConfig),
     Perpl(PerplVenueConfig),
     Binance(BinanceVenueConfig),
+    Aster(AsterVenueConfig),
     Bybit(BybitVenueConfig),
     Univ3(Univ3VenueConfig),
     Univ4(Univ4VenueConfig),
@@ -304,6 +305,11 @@ impl<'de> Deserialize<'de> for VenueConfig {
                     .map_err(de::Error::custom)?;
                 Ok(Self::Binance(config))
             }
+            "Aster" => {
+                let config = serde_json::from_value(Value::Object(object.clone()))
+                    .map_err(de::Error::custom)?;
+                Ok(Self::Aster(config))
+            }
             "Bybit" => {
                 let config = serde_json::from_value(Value::Object(object.clone()))
                     .map_err(de::Error::custom)?;
@@ -369,6 +375,7 @@ impl VenueConfig {
             Self::Coinbase(_) => "Coinbase",
             Self::Perpl(_) => "Perpl",
             Self::Binance(_) => "Binance",
+            Self::Aster(_) => "Aster",
             Self::Bybit(_) => "Bybit",
             Self::Univ3(_) => "Univ3",
             Self::Univ4(_) => "Univ4",
@@ -387,6 +394,7 @@ impl VenueConfig {
             Self::Coinbase(config) => config.instrument.as_ref(),
             Self::Perpl(config) => config.instrument.as_ref(),
             Self::Binance(config) => config.instrument.as_ref(),
+            Self::Aster(config) => config.instrument.as_ref(),
             Self::Bybit(config) => config.instrument.as_ref(),
             Self::Univ3(config) => config.instrument.as_ref(),
             Self::Univ4(config) => config.instrument.as_ref(),
@@ -410,6 +418,7 @@ impl VenueConfig {
             Self::Univ3(venue) => venue.target_base_quantity,
             Self::Univ4(venue) => venue.target_base_quantity,
             Self::Bybit(_)
+            | Self::Aster(_)
             | Self::HelloTrade(_)
             | Self::Hyperliquid(_)
             | Self::Lighter(_)
@@ -450,6 +459,7 @@ impl VenueConfig {
             | Self::Lighter(_)
             | Self::Okx(_)
             | Self::Binance(_)
+            | Self::Aster(_)
             | Self::Bybit(_)
             | Self::Coinbase(_) => KeyUse::Unshared,
         }
@@ -465,6 +475,7 @@ impl VenueConfig {
             Self::Kraken(config) => config.private_key_env.as_deref(),
             Self::Lighter(config) => config.private_key_env.as_deref(),
             Self::Okx(_) | Self::Binance(_) | Self::Bybit(_) => None,
+            Self::Aster(config) => Some(config.private_key_env.as_deref().unwrap_or("ASTER_SIGNER_PRIVATE_KEY")),
             Self::Coinbase(config) => config.private_key_env.as_deref(),
             Self::Perpl(config) => config.private_key_env.as_deref(),
             Self::Univ3(config) => config.private_key_env.as_deref(),
@@ -484,6 +495,7 @@ impl VenueConfig {
             Self::Coinbase(config) => config.tick_size,
             Self::Perpl(config) => config.tick_size,
             Self::Binance(config) => config.tick_size,
+            Self::Aster(config) => config.tick_size,
             Self::Bybit(config) => config.tick_size,
             Self::Univ3(config) => config.tick_size,
             Self::Univ4(config) => config.tick_size,
@@ -1231,6 +1243,21 @@ pub enum HelloTradeNetworkConfig {
     Testnet,
 }
 
+/// An Aster USDT perpetual market, traded with a V3 Agent.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AsterVenueConfig {
+    pub instrument: Option<InstrumentId>,
+    pub tick_size: Option<f64>,
+    pub symbol: Option<String>,
+    pub user_env: Option<String>,
+    pub signer_env: Option<String>,
+    pub private_key_env: Option<String>,
+    pub shutdown_grace_secs: Option<u64>,
+    pub max_order_quantity: Option<f64>,
+    pub max_order_quote_notional: Option<f64>,
+}
+
 /// A Binance Spot or USD-M perpetual market, traded over Binance's WebSocket
 /// API and User Data Stream. Market filters (tick, step, minimums) are read
 /// from `exchangeInfo` at startup.
@@ -1347,6 +1374,9 @@ pub struct StrategyConfig {
     pub signals: Vec<SignalConfig>,
     #[serde(default)]
     pub feeds: Vec<FeedConfig>,
+    /// Reference-only feeds sourced from native bookTicker instead of full depth.
+    #[serde(default)]
+    pub native_bbo_feeds: std::collections::BTreeSet<InstrumentId>,
     #[serde(default)]
     pub global_position_projectors: Vec<GlobalPositionProjectorConfig>,
     /// Removed fields, read only so strategy files that still set them to 0
@@ -1359,9 +1389,9 @@ pub struct StrategyConfig {
     #[serde(default)]
     pub max_short_position: Option<f64>,
     /// Optional per-instrument price collar in basis points. When set for an
-    /// instrument, `SubmitLimit`, `SubmitIoc`, and `ModifyLimit` intents whose
+    /// instrument, `SubmitLimit`, `SubmitIoc`, and `AmendLimit` intents whose
     /// price deviates further than this from the instrument's own book
-    /// (excluding own resting orders) are blocked (`ModifyLimit` becomes a
+    /// (excluding own resting orders) are blocked (`AmendLimit` becomes a
     /// `Cancel`).
     #[serde(default)]
     pub max_order_price_deviation_bps: BTreeMap<InstrumentId, f64>,
@@ -1483,6 +1513,33 @@ impl StrategyConfig {
             &mut errors,
         );
         validate_feeds(&self.feeds, &mut errors);
+        for signal in self.signals.iter().filter(|s| s.signal_type.as_deref() == Some("GuardedReference")) {
+            let local = signal.params.get("instrument").and_then(Value::as_str);
+            let reference = signal.params.get("reference").and_then(Value::as_str);
+            if !self.native_bbo_feeds.iter().any(|id| Some(id.as_str()) == reference)
+                || !self.feeds.iter().any(|f| f.params.get("instrument").and_then(Value::as_str) == local)
+                || self.actors.iter().any(|a| Some(a.valuation()) == signal.id.as_ref()
+                    && Some(a.instrument().as_str()) != local)
+            {
+                errors.push(ValidationError::new("GuardedReference",
+                    "expected matching local actor feed and subscribed native BBO reference"));
+            }
+        }
+        for id in &self.native_bbo_feeds {
+            let name = id.as_str();
+            if !name.starts_with("BINANCE.")
+                || !name.ends_with("USDTP")
+                || self.actors.iter().any(|actor| actor.instrument() == id)
+                || !self.feeds.iter().any(|feed| {
+                    feed.params.get("instrument").and_then(Value::as_str) == Some(name)
+                })
+            {
+                errors.push(ValidationError::new(
+                    "native_bbo_feeds",
+                    format!("{name} must be a subscribed Binance USDT perpetual reference feed"),
+                ));
+            }
+        }
         validate_feed_settings(&self.feed_settings, &self.feeds, &mut errors);
         validate_removed_starting_positions(
             self.removed_starting_position,

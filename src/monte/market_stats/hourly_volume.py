@@ -3,7 +3,8 @@ from __future__ import annotations
 import argparse
 import csv
 from dataclasses import dataclass
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta
+from monte.project_time import PROJECT_TIMEZONE
 import json
 import os
 from pathlib import Path
@@ -29,7 +30,6 @@ from monte.market_stats._common import (
 
 JsonObject = dict[str, Any]
 Runner = Callable[[list[str]], object]
-UTC = timezone.utc
 HOUR_NS = 60 * 60 * 1_000_000_000
 DAY_HOURS = 24
 DEFAULT_CHANNEL = "default"
@@ -335,13 +335,13 @@ def arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="hourly-volume",
         description=(
-            "Compute hourly trade volume for a UTC day by running SignalSampling "
+            "Compute hourly trade volume for a UTC+8 day by running SignalSampling "
             "over TradeAttrImpulse price/quantity signals."
         ),
     )
     parser.add_argument(
         "--date",
-        help="UTC date to compute, YYYY-MM-DD. Defaults to yesterday UTC.",
+        help="UTC+8 date to compute, YYYY-MM-DD. Defaults to yesterday UTC+8.",
     )
     parser.add_argument(
         "--instrument",
@@ -407,16 +407,16 @@ def remote_hourly_volume_command(args: argparse.Namespace, day: date) -> list[st
 
 def parse_date_arg(value: str | None) -> date:
     if value is None:
-        return datetime.now(UTC).date() - timedelta(days=1)
+        return datetime.now(PROJECT_TIMEZONE).date() - timedelta(days=1)
     return date.fromisoformat(value)
 
 
 def day_start_ns(day: date) -> int:
-    return int(datetime.combine(day, time.min, tzinfo=UTC).timestamp() * 1_000_000_000)
+    return int(datetime.combine(day, time.min, tzinfo=PROJECT_TIMEZONE).timestamp() * 1_000_000_000)
 
 
 def ns_to_iso(timestamp_ns: int) -> str:
-    dt = datetime.fromtimestamp(timestamp_ns / 1_000_000_000, UTC)
+    dt = datetime.fromtimestamp(timestamp_ns / 1_000_000_000, PROJECT_TIMEZONE)
     return dt.isoformat().replace("+00:00", "Z")
 
 

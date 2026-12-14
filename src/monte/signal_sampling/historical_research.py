@@ -4,6 +4,7 @@ import argparse
 import csv
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from monte.project_time import PROJECT_TIMEZONE
 import json
 import os
 import posixpath
@@ -374,7 +375,7 @@ class RemoteHistoricalResearchClient:
             )
         )
         remote_elapsed = time.perf_counter() - remote_start
-        remote_completed_at = datetime.now(timezone.utc).isoformat(
+        remote_completed_at = datetime.now(PROJECT_TIMEZONE).isoformat(
             timespec="seconds"
         )
         print(
@@ -580,7 +581,7 @@ class RemoteHistoricalResearchClient:
                 )
             )
             remote_elapsed = time.perf_counter() - remote_start
-            remote_completed_at = datetime.now(timezone.utc).isoformat(
+            remote_completed_at = datetime.now(PROJECT_TIMEZONE).isoformat(
                 timespec="seconds"
             )
             print(
@@ -724,7 +725,7 @@ class RemoteHistoricalResearchClient:
                 )
             )
             remote_elapsed = time.perf_counter() - remote_start
-            remote_completed_at = datetime.now(timezone.utc).isoformat(
+            remote_completed_at = datetime.now(PROJECT_TIMEZONE).isoformat(
                 timespec="seconds"
             )
             print(

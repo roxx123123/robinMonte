@@ -453,7 +453,8 @@ pub(crate) struct SimulatorSpec {
     #[serde(default)]
     pub(crate) cancel_latency_to_md_ms: u64,
     #[serde(default)]
-    pub(crate) modify_latency_to_md_ms: Option<u64>,
+    #[serde(alias = "modify_latency_to_md_ms")]
+    pub(crate) amend_latency_to_md_ms: Option<u64>,
     #[serde(default)]
     pub(crate) fill_delta_vs_md_ms: i64,
     /// See `OrderBookExchangeSimulatorConfig::level_cancel_ahead_exponent`.
@@ -512,7 +513,7 @@ impl From<ClockSpec> for SimulatorClock {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct OutputSpec {
-    /// Strategy submits, cancels, modifies, and IOC submits.
+    /// Strategy submits, cancels, amends, and IOC submits.
     #[serde(default)]
     pub(crate) actions_csv: Option<PathBuf>,
     /// Every simulated response but fills: accepts, rejects, cancel
@@ -969,6 +970,7 @@ mod tests {
         for instrument in [
             "PERPL.MONAUSDP",
             "HELLOTRADE.BTCUSDCP",
+            "ASTER.LTCUSDTP",
             "BINANCE.BTCUSDT",
             "BINANCE.BTCUSDTP",
             "BITGET.BTCUSDT",

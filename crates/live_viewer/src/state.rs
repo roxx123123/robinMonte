@@ -231,6 +231,13 @@ impl SharedState {
         state.broadcast(event);
     }
 
+    pub(crate) fn expire_pending_cancels(&self) {
+        let mut state = self.inner.lock().expect("viewer state poisoned");
+        for (strategy_id, lines) in state.logs.expire_pending(std::time::Instant::now()) {
+            state.broadcast(sse_json("strategy_log", &StrategyLogUpdate { strategy_id, lines }));
+        }
+    }
+
     pub(crate) fn strategy_log(&self, strategy_id: &str) -> StrategyLogUpdate {
         let state = self.inner.lock().expect("viewer state poisoned");
         StrategyLogUpdate {
@@ -562,6 +569,8 @@ pub(crate) struct ViewerStrategyActor {
     pub(crate) fair_value: Option<serde_json::Value>,
     pub(crate) fair_value_number: Option<f64>,
     pub(crate) fair_value_is_valid: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) quote_controls: Option<monte_core::strategy_telemetry::QuoterControlsSnapshot>,
 }
 
 pub(crate) type ViewerStrategyOrder = monte_core::strategy_telemetry::StrategyOrderSnapshot;

@@ -84,7 +84,8 @@ impl Quoter {
         let awaiting_submit = side_orders(ctx, side).any(|order| {
             order.status == ActorOrderStatus::PendingSubmit
                 && (!ctx.can_cancel_pending_submit
-                    || self.price_change_mode == QuoterPriceChangeMode::SubmitThenCancel)
+                    || self.effective_price_change_mode()
+                        == QuoterPriceChangeMode::SubmitThenCancel)
         });
         let missing = if awaiting_submit { Vec::new() } else { missing };
 
@@ -95,7 +96,15 @@ impl Quoter {
             self.cancel_orders(ctx, stale, intents);
             return;
         }
-        match self.price_change_mode {
+        if self.pipelines_cancels() {
+            self.cancel_orders(
+                ctx,
+                side_orders(ctx, side)
+                    .filter(|order| order.status == ActorOrderStatus::PendingCancel),
+                intents,
+            );
+        }
+        match self.effective_price_change_mode() {
             QuoterPriceChangeMode::CancelThenSubmit => {
                 let stale: Vec<_> = stale.collect();
                 let cancel_in_flight = side_orders(ctx, side)
@@ -118,9 +127,9 @@ impl Quoter {
                     self.cancel_orders(ctx, stale, intents);
                 }
             }
-            // The strategy build refuses `Modify` with more than one level:
-            // a modify names a side, not the order at one end of the ladder.
-            QuoterPriceChangeMode::CancelAndSubmit | QuoterPriceChangeMode::Modify => {
+            // The strategy build refuses `Amend` with more than one level:
+            // an amend names a side, not the order at one end of the ladder.
+            QuoterPriceChangeMode::CancelAndSubmit | QuoterPriceChangeMode::Amend => {
                 self.cancel_orders(ctx, stale, intents);
                 self.submit_levels(ctx, side, &missing, intents);
             }
@@ -134,9 +143,14 @@ impl Quoter {
     ) -> Vec<OrderIntent> {
         match event.event {
             ActorOrderEventKind::Accepted => self.on_signal_update(ctx),
+            ActorOrderEventKind::CancelAccepted | ActorOrderEventKind::Expired
+                if self.pipelines_cancels() =>
+            {
+                self.on_signal_update(ctx)
+            }
             ActorOrderEventKind::CancelAccepted
                 if matches!(
-                    self.price_change_mode,
+                    self.effective_price_change_mode(),
                     QuoterPriceChangeMode::CancelThenSubmit
                         | QuoterPriceChangeMode::SubmitThenCancel
                 ) =>

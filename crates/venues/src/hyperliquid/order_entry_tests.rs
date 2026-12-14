@@ -146,7 +146,7 @@ fn replace(old: &str, new: &str, price: f64) -> ReplaceOrderRequest {
     }
 }
 
-fn modify_error(post: &Value, error: &str) -> Value {
+fn amend_error(post: &Value, error: &str) -> Value {
     reply(post, json!([{"error": error}]))
 }
 
@@ -180,7 +180,7 @@ fn cancel_accepted(id: &str) -> OrderEvent {
 /// under its own. Its reply accepts the new order, and the old order's update
 /// ends it as cancelled.
 #[test]
-fn a_replace_is_one_modify_that_cancels_the_old_order_and_rests_the_new() {
+fn a_replace_is_one_amend_that_cancels_the_old_order_and_rests_the_new() {
     let mut orders = orders();
     resting(&mut orders, "o1", 0.003, 77);
     orders.replace(&replace("o1", "o2", 60_001.0), NOW).unwrap();
@@ -216,7 +216,7 @@ fn a_replace_is_one_modify_that_cancels_the_old_order_and_rests_the_new() {
 /// A new order the venue refuses after cancelling the old one, such as a
 /// post-only order that would cross, leaves the old order to its update.
 #[test]
-fn a_modify_whose_new_order_is_refused_still_cancels_the_old_order() {
+fn an_amend_whose_new_order_is_refused_still_cancels_the_old_order() {
     let mut orders = orders();
     resting(&mut orders, "o1", 0.003, 77);
     orders.replace(&replace("o1", "o2", 60_100.0), NOW).unwrap();
@@ -224,7 +224,7 @@ fn a_modify_whose_new_order_is_refused_still_cancels_the_old_order() {
     assert_eq!(
         events(
             &mut orders,
-            modify_error(
+            amend_error(
                 &post,
                 "Error placing new order during modify: Post only order would have immediately matched, bbo was 60050@60060."
             )
@@ -243,46 +243,46 @@ fn a_modify_whose_new_order_is_refused_still_cancels_the_old_order() {
     );
 }
 
-/// A modify of an order the venue does not hold rolls back only when the old
-/// order's placement is still unacknowledged (the modify may have overtaken
+/// An amend of an order the venue does not hold rolls back only when the old
+/// order's placement is still unacknowledged (the amend may have overtaken
 /// it). Once the old order was acknowledged, it has filled or cancelled on the
 /// venue with its update in flight, so only the new order is rejected while
 /// the old order stays pending cancel until that update arrives.
 #[test]
-fn a_modify_of_an_order_the_venue_does_not_hold_rolls_back_only_while_placing() {
-    // Unacknowledged parent: modify may have overtaken the placement, so roll back.
+fn an_amend_of_an_order_the_venue_does_not_hold_rolls_back_only_while_placing() {
+    // Unacknowledged parent: amend may have overtaken the placement, so roll back.
     let mut orders = orders();
     orders
         .submit(&submit("o1", Side::Buy, 60_000.0, 0.003), NOW)
         .unwrap();
     let _place = posts(&mut orders).remove(0);
     orders.replace(&replace("o1", "o2", 60_001.0), NOW).unwrap();
-    let modify = posts(&mut orders).remove(0);
+    let amend = posts(&mut orders).remove(0);
     assert_eq!(
         events(
             &mut orders,
-            modify_error(&modify, "Cannot modify canceled or filled order")
+            amend_error(&amend, "Cannot modify canceled or filled order")
         ),
         vec![
             rolled_back("o1"),
             rejected("o2", RejectReason::ReplacedOrderGone)
         ]
     );
-    // The old order is untouched and can be cancelled or modified again.
+    // The old order is untouched and can be cancelled or amended again.
     assert_eq!(
         orders.cancel(&cancel("o1", Side::Buy)),
         CancelAction::Queued
     );
 
-    // Unacknowledged parent when modify was sent, then placement ack arrives
-    // before the modify's MODIFY_TARGET_GONE error: still rolls back parent.
+    // Unacknowledged parent when amend was sent, then placement ack arrives
+    // before the amend's AMEND_TARGET_GONE error: still rolls back parent.
     let mut orders = self::orders();
     orders
         .submit(&submit("o1", Side::Buy, 60_000.0, 0.003), NOW)
         .unwrap();
     let place = posts(&mut orders).remove(0);
     orders.replace(&replace("o1", "o2", 60_001.0), NOW).unwrap();
-    let modify = posts(&mut orders).remove(0);
+    let amend = posts(&mut orders).remove(0);
     // Placement ack arrives first, clearing `placing`, while `cancel_early` remembers.
     let accepted = events(
         &mut orders,
@@ -292,7 +292,7 @@ fn a_modify_of_an_order_the_venue_does_not_hold_rolls_back_only_while_placing() 
     assert_eq!(
         events(
             &mut orders,
-            modify_error(&modify, "Cannot modify canceled or filled order")
+            amend_error(&amend, "Cannot modify canceled or filled order")
         ),
         vec![
             rolled_back("o1"),
@@ -313,7 +313,7 @@ fn a_modify_of_an_order_the_venue_does_not_hold_rolls_back_only_while_placing() 
     assert_eq!(
         events(
             &mut orders,
-            modify_error(&post, "Cannot modify canceled or filled order")
+            amend_error(&post, "Cannot modify canceled or filled order")
         ),
         vec![rejected("o2", RejectReason::ReplacedOrderGone)]
     );
@@ -344,7 +344,7 @@ fn a_modify_of_an_order_the_venue_does_not_hold_rolls_back_only_while_placing() 
     assert_eq!(
         events(
             &mut orders,
-            modify_error(&post, "Cannot modify canceled or filled order")
+            amend_error(&post, "Cannot modify canceled or filled order")
         ),
         vec![rejected("o2", RejectReason::ReplacedOrderGone)]
     );
@@ -357,7 +357,7 @@ fn a_modify_of_an_order_the_venue_does_not_hold_rolls_back_only_while_placing() 
     );
     assert!(!orders.has_open_orders());
 
-    // Parent already ended locally before the modify reply arrived.
+    // Parent already ended locally before the amend reply arrived.
     let mut orders = self::orders();
     resting(&mut orders, "o1", 0.003, 77);
     orders.replace(&replace("o1", "o2", 60_001.0), NOW).unwrap();
@@ -369,17 +369,17 @@ fn a_modify_of_an_order_the_venue_does_not_hold_rolls_back_only_while_placing() 
     assert_eq!(
         events(
             &mut orders,
-            modify_error(&post, "Cannot modify canceled or filled order")
+            amend_error(&post, "Cannot modify canceled or filled order")
         ),
         vec![rejected("o2", RejectReason::ReplacedOrderGone)]
     );
 }
 
-/// The new order of an unanswered modify can be modified at once. Applied in
-/// order, the chain ends at the last; a modify that overtakes the one it names
+/// The new order of an unanswered amend can be amended at once. Applied in
+/// order, the chain ends at the last; an amend that overtakes the one it names
 /// is refused and rolls back, leaving that order to arrive and rest.
 #[test]
-fn a_modify_can_name_the_new_order_of_an_unanswered_modify() {
+fn an_amend_can_name_the_new_order_of_an_unanswered_amend() {
     for overtaken in [false, true] {
         let mut orders = orders();
         resting(&mut orders, "o1", 0.003, 77);
@@ -405,7 +405,7 @@ fn a_modify_can_name_the_new_order_of_an_unanswered_modify() {
             assert_eq!(
                 events(
                     &mut orders,
-                    modify_error(&second, "Cannot modify canceled or filled order")
+                    amend_error(&second, "Cannot modify canceled or filled order")
                 ),
                 vec![
                     rolled_back("o2"),
@@ -444,7 +444,7 @@ fn a_modify_can_name_the_new_order_of_an_unanswered_modify() {
 }
 
 /// What a replace cannot do is refused before anything is sent, and a refusal
-/// of the whole post rolls the modify back.
+/// of the whole post rolls the amend back.
 #[test]
 fn replaces_are_refused_or_rolled_back_when_they_cannot_apply() {
     let mut orders = orders();
@@ -484,10 +484,10 @@ fn replaces_are_refused_or_rolled_back_when_they_cannot_apply() {
     );
 }
 
-/// A modify still queued when the connection drops never went out: its new
+/// An amend still queued when the connection drops never went out: its new
 /// order is rejected, and recovery's cancel-all cancels the old one.
 #[test]
-fn a_lost_connection_rejects_the_new_order_of_an_unsent_modify() {
+fn a_lost_connection_rejects_the_new_order_of_an_unsent_amend() {
     let mut orders = orders();
     resting(&mut orders, "o1", 0.003, 77);
     orders.replace(&replace("o1", "o2", 60_001.0), NOW).unwrap();
@@ -711,12 +711,12 @@ fn a_cancel_of_an_unsent_placement_skips_the_wire_and_cancels_locally() {
     );
 }
 
-/// Cancelling the unsent child of a queued modify skips the modify and cancels
+/// Cancelling the unsent child of a queued amend skips the amend and cancels
 /// the resting parent via `cancelByCloid`; if the parent was also unsent, both
 /// cancel locally without hitting the wire.
 #[test]
-fn a_cancel_of_an_unsent_modify_child_cancels_locally_and_preserves_parent_cancel() {
-    // Case 1: resting parent o1, queued modify o1 -> o2, then cancel o2.
+fn a_cancel_of_an_unsent_amend_child_cancels_locally_and_preserves_parent_cancel() {
+    // Case 1: resting parent o1, queued amend o1 -> o2, then cancel o2.
     let mut orders = orders();
     resting(&mut orders, "o1", 0.003, 77);
     orders.replace(&replace("o1", "o2", 60_001.0), NOW).unwrap();
@@ -733,7 +733,7 @@ fn a_cancel_of_an_unsent_modify_child_cancels_locally_and_preserves_parent_cance
         cloid_text(cloid(1))
     );
 
-    // Case 2: unsent parent o1, queued modify o1 -> o2, then cancel o2.
+    // Case 2: unsent parent o1, queued amend o1 -> o2, then cancel o2.
     let mut orders = self::orders();
     orders
         .submit(&submit("o1", Side::Buy, 60_000.0, 0.003), NOW)
@@ -1031,7 +1031,7 @@ fn an_error_for_the_whole_batch_rejects_every_order_in_it() {
 
 /// The venue's rate limits are `RateLimited`, so the strategy backs off the
 /// venue rather than counting them toward a reject policy and stopping:
-/// placements, modifies, and cancels alike.
+/// placements, amends, and cancels alike.
 #[test]
 fn rate_limit_refusals_are_rate_limited() {
     const CONGESTED: &str = "L1 is congested. Rate limited based on master account maker share.";
@@ -1067,12 +1067,12 @@ fn rate_limit_refusals_are_rate_limited() {
         }]
     ));
 
-    // A modify refused whole: the old order stays, the new one is refused.
+    // An amend refused whole: the old order stays, the new one is refused.
     resting(&mut orders, "o5", 0.003, 80);
     orders.replace(&replace("o5", "o6", 60_100.0), NOW).unwrap();
     let post = posts(&mut orders).remove(0);
     assert_eq!(
-        events(&mut orders, modify_error(&post, CONGESTED)),
+        events(&mut orders, amend_error(&post, CONGESTED)),
         vec![
             rolled_back("o5"),
             rejected(
@@ -1850,7 +1850,7 @@ fn the_live_venue_starts_trades_and_replaces() {
     socket.send(reply(&post, json!([{"resting": {"oid": 77}}])));
     wait_for(&mut venue, |events| !events.is_empty());
 
-    // A replace goes out as one modify naming the old order by cloid, the new
+    // A replace goes out as one amend naming the old order by cloid, the new
     // order under its own.
     venue
         .replace(ReplaceOrderRequest {
@@ -1858,10 +1858,10 @@ fn the_live_venue_starts_trades_and_replaces() {
             submit: submit("o2", Side::Buy, 60_001.0, 0.002),
         })
         .unwrap();
-    let modify = socket.expect("batchModify");
-    assert_eq!(action(&modify)["modifies"][0]["oid"], first_cloid);
-    assert_eq!(action(&modify)["modifies"][0]["order"]["p"], "60001");
-    assert_ne!(action(&modify)["modifies"][0]["order"]["c"], first_cloid);
+    let amend = socket.expect("batchModify");
+    assert_eq!(action(&amend)["modifies"][0]["oid"], first_cloid);
+    assert_eq!(action(&amend)["modifies"][0]["order"]["p"], "60001");
+    assert_ne!(action(&amend)["modifies"][0]["order"]["c"], first_cloid);
 }
 
 #[test]
@@ -2168,7 +2168,7 @@ fn a_burst_of_submits_goes_out_at_once_in_batches() {
 }
 
 /// Every request is timed, so the strategy writes its action record: those a
-/// post carries when it is written to the socket, a modify under its new
+/// post carries when it is written to the socket, an amend under its new
 /// order, and those nothing is sent for as soon as that is known.
 #[test]
 fn every_request_is_timed_sent_or_not() {
@@ -2353,14 +2353,14 @@ fn hyperliquid_testnet_takes_our_signed_orders_and_cancels() {
     );
 }
 
-/// The live testnet takes our modifies: a replace cancels the old order and
+/// The live testnet takes our amends: a replace cancels the old order and
 /// rests the new one under its own cloid, and a replace of a new order whose
-/// modify is unanswered still lands on it. Needs a funded testnet account's
+/// amend is unanswered still lands on it. Needs a funded testnet account's
 /// key in `HYPERLIQUID_TESTNET_KEY`. Run with
-/// `cargo test -p monte-venues -- --ignored hyperliquid_testnet_takes_our_modifies`.
+/// `cargo test -p monte-venues -- --ignored hyperliquid_testnet_takes_our_amends`.
 #[test]
 #[ignore = "trades on the Hyperliquid testnet"]
-fn hyperliquid_testnet_takes_our_modifies() {
+fn hyperliquid_testnet_takes_our_amends() {
     let key = std::env::var("HYPERLIQUID_TESTNET_KEY").expect("HYPERLIQUID_TESTNET_KEY");
     let config = HyperliquidLiveConfig {
         instrument: instrument(),
@@ -2405,7 +2405,7 @@ fn hyperliquid_testnet_takes_our_modifies() {
         has(events, "accepted", "m2") && has(events, "canceled", "m1")
     });
 
-    // Pipelined: m3's modify names m2, then m4's names m3 before any answer.
+    // Pipelined: m3's amend names m2, then m4's names m3 before any answer.
     venue.replace(replace("m2", "m3", 20_002.0)).unwrap();
     venue.replace(replace("m3", "m4", 20_003.0)).unwrap();
     let pipelined = wait_for(&mut venue, |events| {

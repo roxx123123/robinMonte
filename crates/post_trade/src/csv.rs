@@ -465,7 +465,7 @@ impl PostTradeCsvContext {
         match action.action_type {
             ActionType::Submit | ActionType::IocSubmit => self.record_submit(raw_id, action),
             ActionType::Cancel => self.record_cancel(raw_id, action.clone()),
-            ActionType::Modify => {
+            ActionType::Amend => {
                 if let Some(parent) = action.parent_internal_order_id.as_ref() {
                     self.record_replaced_parent(parent.to_string(), action);
                 }
@@ -866,7 +866,7 @@ fn action_type_text(action_type: ActionType) -> &'static str {
         ActionType::Submit => "submit",
         ActionType::Cancel => "cancel",
         ActionType::IocSubmit => "ioc_submit",
-        ActionType::Modify => "modify",
+        ActionType::Amend => "amend",
     }
 }
 
@@ -1062,7 +1062,7 @@ mod tests {
     }
 
     /// The CSVs name an order by its ID's nonce, as the JSONL's full ID ends,
-    /// not by the order the writer first saw it: a modify can be recorded
+    /// not by the order the writer first saw it: an amend can be recorded
     /// before a submit with a lower nonce, and a nonce can go unused.
     #[test]
     fn csv_rows_name_orders_by_their_id_nonce() {

@@ -34,8 +34,8 @@ class StrategySimulationTests(unittest.TestCase):
     REPO_ROOT = Path(__file__).resolve().parents[1]
     START_NS = 1_796_396_400_000_000_000
     END_NS = 1_796_397_299_000_000_000
-    PERPL_MODIFY_START_NS = 1_782_694_800_000_000_000
-    PERPL_MODIFY_END_NS = 1_782_695_697_083_282_205
+    PERPL_AMEND_START_NS = 1_782_694_800_000_000_000
+    PERPL_AMEND_END_NS = 1_782_695_697_083_282_205
     PERPL_START_NS = 1_782_706_800_000_000_000
     PERPL_END_NS = 1_782_707_700_000_000_000
 
@@ -195,8 +195,8 @@ class StrategySimulationTests(unittest.TestCase):
             "Midpoint:28a51140ae0ab274",
         )
         self.assertEqual(
-            SimulatorConfig("KURU1.MONUSDC", modify_latency_to_md_ms=125).to_dict()[
-                "modify_latency_to_md_ms"
+            SimulatorConfig("KURU1.MONUSDC", amend_latency_to_md_ms=125).to_dict()[
+                "amend_latency_to_md_ms"
             ],
             125,
         )
@@ -862,27 +862,27 @@ class StrategySimulationTests(unittest.TestCase):
         self.assertEqual(int(state_rows[1]["timestamp"]), open_ns)
         self.assertEqual(int(state_rows[2]["timestamp"]), close_ns)
 
-    def test_perpl_coinbase_modify_quoter_simulation_matches_fixtures(self) -> None:
+    def test_perpl_coinbase_amend_quoter_simulation_matches_fixtures(self) -> None:
         cargo = shutil.which("cargo")
         if cargo is None:
             self.skipTest("cargo is required to run the Rust simulation backend")
 
         expected_dir = (
-            self.FIXTURES / "simulations/perpl_coinbase_modify_2026-06-29_010000_011457"
+            self.FIXTURES / "simulations/perpl_coinbase_amend_2026-06-29_010000_011457"
         )
         with TemporaryDirectory() as tmp:
             output = SimulationOutput(Path(tmp), SIMULATION_CSVS)
 
-            result = self._modify_simulation(output).run(self.REPO_ROOT, cargo=cargo)
+            result = self._amend_simulation(output).run(self.REPO_ROOT, cargo=cargo)
 
             strategy_json = json.loads((Path(tmp) / "strategy.json").read_text())
             self.assertEqual(
                 strategy_json["actors"][0]["price_change_mode"],
-                "modify",
+                "amend",
             )
             simulation_json = json.loads((Path(tmp) / "simulation.json").read_text())
             self.assertEqual(
-                simulation_json["simulator"]["modify_latency_to_md_ms"],
+                simulation_json["simulator"]["amend_latency_to_md_ms"],
                 800,
             )
             self.load_result_fixture(
@@ -890,8 +890,8 @@ class StrategySimulationTests(unittest.TestCase):
             )
             self.assert_summary_pnl_identity(result.summary)
             stats = result.summary["instr_stats"]["PERPL.MONAUSDP"]
-            # A modify is a submit attempt and a cancel attempt: 7 plain
-            # submits and 6 plain cancels alongside 134 modifies.
+            # An amend is a submit attempt and a cancel attempt: 7 plain
+            # submits and 6 plain cancels alongside 134 amends.
             self.assertEqual(stats["num_submit_attempts"], 141)
             self.assertEqual(stats["num_cancel_attempts"], 140)
             # One post-only crossing: Perpl's `Change` does both or neither,
@@ -911,20 +911,20 @@ class StrategySimulationTests(unittest.TestCase):
                 action_rows = list(csv.DictReader(handle))
             self.assertEqual(
                 {row["action_type"] for row in action_rows},
-                {"submit", "modify", "cancel"},
+                {"submit", "amend", "cancel"},
             )
-            modifies = [row for row in action_rows if row["action_type"] == "modify"]
-            self.assertEqual(len(modifies), 134)
+            amends = [row for row in action_rows if row["action_type"] == "amend"]
+            self.assertEqual(len(amends), 134)
             self.assertEqual(
-                {(row["order_type"], row["time_in_force"]) for row in modifies},
+                {(row["order_type"], row["time_in_force"]) for row in amends},
                 {("limit", "gtc")},
             )
-            # Every modify creates a new order, so submits and modifies share
+            # Every amend creates a new order, so submits and amends share
             # one run of order IDs.
             new_order_ids = [
                 row["internal_order_id"]
                 for row in action_rows
-                if row["action_type"] in ("submit", "modify")
+                if row["action_type"] in ("submit", "amend")
             ]
             self.assertEqual(
                 new_order_ids,
@@ -950,7 +950,7 @@ class StrategySimulationTests(unittest.TestCase):
                     "atomic cancel/replace batch reverted": 1,
                 },
             )
-            # Each modify cancels its parent, so almost every cancel
+            # Each amend cancels its parent, so almost every cancel
             # acknowledgement belongs to an order no cancel action named.
             cancel_action_ids = {
                 row["internal_order_id"]
@@ -1080,8 +1080,8 @@ class StrategySimulationTests(unittest.TestCase):
         # Coinbase's 01:00 segment: PERPL packets arrive while Coinbase's
         # midpoint is still invalid, putting the strategy into normal_paused
         # before Coinbase seeds and the 2 s resume delay runs.
-        pause_start_ns = self.PERPL_MODIFY_START_NS - 10 * 1_000_000_000
-        pause_end_ns = self.PERPL_MODIFY_START_NS + 120 * 1_000_000_000
+        pause_start_ns = self.PERPL_AMEND_START_NS - 10 * 1_000_000_000
+        pause_end_ns = self.PERPL_AMEND_START_NS + 120 * 1_000_000_000
 
         def first_normal_ns(output: SimulationOutput) -> int:
             # States are written as they change, so this is the resume.
@@ -1098,7 +1098,7 @@ class StrategySimulationTests(unittest.TestCase):
             def simulation(
                 output: SimulationOutput, delay_seconds: float
             ) -> StrategySimulation:
-                sim = self._modify_simulation(output)
+                sim = self._amend_simulation(output)
                 params = dict(sim.strategy.pnl_monitor_params)
                 params["pnl_mark_resume_delay_seconds"] = delay_seconds
                 return replace(
@@ -1186,8 +1186,8 @@ class StrategySimulationTests(unittest.TestCase):
         with output.actions_csv.open() as handle:
             actions = list(csv.DictReader(handle))
         responses = StrategySimulationTests.read_responses_and_fills(output.directory)
-        if any(row["action_type"] == "modify" for row in actions):
-            raise ValueError("short_exposure_path does not model modifies")
+        if any(row["action_type"] == "amend" for row in actions):
+            raise ValueError("short_exposure_path does not model amends")
         events = sorted(
             [(int(row["timestamp"]), 0, index, row) for index, row in enumerate(responses)]
             + [(int(row["timestamp"]), 1, index, row) for index, row in enumerate(actions)],
@@ -1523,7 +1523,7 @@ class StrategySimulationTests(unittest.TestCase):
         self,
         tmp_path: Path,
         *,
-        modify: bool,
+        amend: bool,
         gas: dict[str, Any] | None,
         market_data_root: Path | None = None,
     ) -> tuple[dict[str, Any], list[dict[str, str]]]:
@@ -1537,7 +1537,7 @@ class StrategySimulationTests(unittest.TestCase):
             "instrument": "KURU2.MONUSDC",
             "iterations_max": 10,
             "iterations_widen": 10,
-            "price_change_mode": "modify" if modify else "cancel_and_submit",
+            "price_change_mode": "amend" if amend else "cancel_and_submit",
             "prop_maintain": 0.0,
             "prop_skew_entry": 0.0,
             "prop_skew_exit": 0.0,
@@ -1545,7 +1545,7 @@ class StrategySimulationTests(unittest.TestCase):
             "type": "Quoter",
             "valuation": "Midpoint:kuru2",
         }
-        if modify:
+        if amend:
             quoter["post_only"] = True
         strategy = {
             "actors": [quoter],
@@ -1610,7 +1610,7 @@ class StrategySimulationTests(unittest.TestCase):
             with self.assertRaises(AssertionError) as raised:
                 self._run_kuru2_gas_simulation(
                     tmp_path,
-                    modify=False,
+                    amend=False,
                     gas={"KURU2.MONUSDC": {}},
                     market_data_root=legacy_root,
                 )
@@ -1619,42 +1619,42 @@ class StrategySimulationTests(unittest.TestCase):
     def test_kuru2_gas_charges_each_call_its_limit(self) -> None:
         """Each KURU2 call pays its gas limit at base fee plus tip, valued at
         the ending mark, apart from `pnl`. Cancel-and-submit sends every
-        request alone (420,000 + 100,000 gas); a post-only modify sends its
+        request alone (420,000 + 100,000 gas); a post-only amend sends its
         cancel and place as one packed call (420,000 + 2 x 100,000)."""
         gwei = 102e-9  # MON per gas at a 100 gwei base fee and a 2 gwei tip
         # The fixture's recording predates naming its base asset, so what
         # prices MON is given.
         gas = {"KURU2.MONUSDC": {"priority_fee_gwei": 2, "mark_instrument": "KURU2.MONUSDC"}}
         with TemporaryDirectory() as tmp:
-            plain, _ = self._run_kuru2_gas_simulation(Path(tmp), modify=False, gas=None)
+            plain, _ = self._run_kuru2_gas_simulation(Path(tmp), amend=False, gas=None)
         self.assertNotIn("gas_quote", plain)
         self.assertNotIn("pnl_after_gas", plain)
         self.assertNotIn("gas", plain["instr_stats"]["KURU2.MONUSDC"])
 
-        for modify in (False, True):
-            with self.subTest(modify=modify), TemporaryDirectory() as tmp:
+        for amend in (False, True):
+            with self.subTest(amend=amend), TemporaryDirectory() as tmp:
                 summary, actions = self._run_kuru2_gas_simulation(
-                    Path(tmp), modify=modify, gas=gas
+                    Path(tmp), amend=amend, gas=gas
                 )
                 stats = summary["instr_stats"]["KURU2.MONUSDC"]
                 counts = Counter(row["action_type"] for row in actions)
-                if modify:
-                    self.assertGreater(counts["modify"], 100)
+                if amend:
+                    self.assertGreater(counts["amend"], 100)
                     # The limits below assume no IOC, which sends its cycle's
-                    # requests alone, and no modify sharing its call with
+                    # requests alone, and no amend sharing its call with
                     # another order on its side of the cycle.
                     self.assertEqual(counts["ioc_submit"], 0)
                     per_call = Counter((row["timestamp"], row["side"]) for row in actions)
                     for row in actions:
-                        if row["action_type"] == "modify":
+                        if row["action_type"] == "amend":
                             self.assertEqual(per_call[(row["timestamp"], row["side"])], 1)
-                    calls = counts["modify"] + counts["submit"] + counts["cancel"]
+                    calls = counts["amend"] + counts["submit"] + counts["cancel"]
                     limits = (
-                        620_000 * counts["modify"]
+                        620_000 * counts["amend"]
                         + 520_000 * (counts["submit"] + counts["cancel"])
                     )
                 else:
-                    self.assertEqual(counts["modify"], 0)
+                    self.assertEqual(counts["amend"], 0)
                     calls = counts["submit"] + counts["cancel"]
                     limits = 520_000 * calls
                 self.assertEqual(stats["gas"]["calls"], calls)
@@ -1668,7 +1668,7 @@ class StrategySimulationTests(unittest.TestCase):
                 self.assertAlmostEqual(
                     summary["pnl_after_gas"], summary["pnl"] - summary["gas_quote"]
                 )
-                if not modify:
+                if not amend:
                     # Gas leaves trading alone: the ungassed run's fills and PnL.
                     self.assertEqual(
                         stats["num_fills"],
@@ -2175,7 +2175,7 @@ class StrategySimulationTests(unittest.TestCase):
         stats and the responses for the venue's own checks: fills come at the
         order's price and side, for no more than its size, and only post-only
         orders crossing the book are rejected, against the venue's liquidity
-        or what our orders already took from it. A `modify` Quoter's new order
+        or what our orders already took from it. A `amend` Quoter's new order
         is also rejected when the order it replaces has already left the book.
         Unless `rejects_cross_the_strategys_book` is false, as on venue time,
         each post-only reject crosses the book the strategy had seen.
@@ -2254,7 +2254,7 @@ class StrategySimulationTests(unittest.TestCase):
         self.assertLessEqual(max(filled.values()), 0.001 + 1e-12)
         for reject in (row for row in responses if row["response_type"] == "rejected"):
             if (
-                quoter["price_change_mode"] == "modify"
+                quoter["price_change_mode"] == "amend"
                 and reject["response_detail"] == "replaced order already left the book"
             ):
                 continue
@@ -2365,18 +2365,18 @@ class StrategySimulationTests(unittest.TestCase):
     def test_hyperliquid_btcusdcp_simulation_matches_fixtures(self) -> None:
         """HYPERLIQUID.BTCUSDCP, a level venue that sends an image of 20
         levels a side, each block's a tenth of a millisecond before that
-        block's trades. The Quoter reprices with modifies, which Hyperliquid
+        block's trades. The Quoter reprices with amends, which Hyperliquid
         lets it send before the last one is answered.
 
         12 fills on a $1 tick (0.01 BTC). Five submits reach the book after
         the price has moved through them and are rejected as post-only
-        crossings. Four modifies name an order that filled before the modify
-        arrived, or the new order of such a modify, and are rejected because
+        crossings. Four amends name an order that filled before the amend
+        arrived, or the new order of such an amend, and are rejected because
         it already left the book; once the fill is known, the chain is not
         extended. The cancel sent on that fill is dropped unanswered when its
-        order's modify is rejected, as a cancel is when its order fills. The
+        order's amend is rejected, as a cancel is when its order fills. The
         Quoter reaches its -0.005 short limit and quotes only bids while at
-        it. No modify crosses in this minute; the simulator's unit tests
+        it. No amend crosses in this minute; the simulator's unit tests
         cover one.
         """
         stats, responses = self.run_level_venue_quoter(
@@ -2517,7 +2517,7 @@ class StrategySimulationTests(unittest.TestCase):
     def run_clmm_venue_simulation(
         self, fixture_dir: str, instrument: str
     ) -> tuple[dict, list[dict]]:
-        """Run a CLMM venue's combined post-only `modify` Quoter + IOC Aggressor
+        """Run a CLMM venue's combined post-only `amend` Quoter + IOC Aggressor
         fixture on recorded Monad pool data and verify passive rebate and
         aggressive taker-fee invariants.
         """
@@ -2535,7 +2535,7 @@ class StrategySimulationTests(unittest.TestCase):
         quoter, aggressor = expected_strategy["actors"]
         self.assertEqual(quoter["type"], "Quoter")
         self.assertEqual(quoter["instrument"], instrument)
-        self.assertEqual(quoter["price_change_mode"], "modify")
+        self.assertEqual(quoter["price_change_mode"], "amend")
         self.assertTrue(quoter["post_only"])
         self.assertEqual(aggressor["type"], "Aggressor")
         self.assertEqual(aggressor["instrument"], instrument)
@@ -2609,7 +2609,7 @@ class StrategySimulationTests(unittest.TestCase):
         return stats, responses
 
     def test_univ3_monusdc_3000_simulation_matches_fixtures(self) -> None:
-        """UNIV3.143.MONUSDC_3000 (0.3% fee tier), post-only modify Quoter
+        """UNIV3.143.MONUSDC_3000 (0.3% fee tier), post-only amend Quoter
         plus inventory-flattening IOC Aggressor over 08:15:10-08:45:00 UTC on
         2026-11-29 with 400 ms block latency.
         """
@@ -2623,7 +2623,7 @@ class StrategySimulationTests(unittest.TestCase):
         self.assertEqual(stats["num_submit_rejects"], 42)
 
     def test_univ4_monusdc_500_simulation_matches_fixtures(self) -> None:
-        """UNIV4.143.MONUSDC_500 (0.05% fee tier), post-only modify Quoter
+        """UNIV4.143.MONUSDC_500 (0.05% fee tier), post-only amend Quoter
         plus inventory-flattening IOC Aggressor over 07:45:10-08:00:00 UTC on
         2026-11-29 with 400 ms block latency.
         """
@@ -2731,14 +2731,14 @@ class StrategySimulationTests(unittest.TestCase):
             tick_sizes={"KURU2.MONUSDC": 0.000001},
         )
 
-    def _modify_simulation(self, output: SimulationOutput) -> StrategySimulation:
-        """A Quoter that reprices with modifies rather than cancel-and-submit.
+    def _amend_simulation(self, output: SimulationOutput) -> StrategySimulation:
+        """A Quoter that reprices with amends rather than cancel-and-submit.
 
-        It trades Perpl, a venue with a native modify that cancels by the
+        It trades Perpl, a venue with a native amend that cancels by the
         exchange's order ID, so a new order waits for its ack before it can be
-        modified or cancelled (the venue capability table).
+        amended or cancelled (the venue capability table).
 
-        The edge, the post-only flag, and the modify latency are picked so the
+        The edge, the post-only flag, and the amend latency are picked so the
         run reaches both replace outcomes this window can show: the new order
         resting in the parent's place, and the whole replace rolling back and
         leaving the parent.
@@ -2754,7 +2754,7 @@ class StrategySimulationTests(unittest.TestCase):
             prop_skew_entry=0,
             prop_skew_exit=0,
             prop_maintain=0,
-            price_change_mode="modify",
+            price_change_mode="amend",
             post_only=True,
         )
         strategy = Strategy(
@@ -2770,14 +2770,14 @@ class StrategySimulationTests(unittest.TestCase):
         return StrategySimulation(
             strategy=strategy,
             market_data_root=self.FIXTURES / "market_data",
-            start_ns=self.PERPL_MODIFY_START_NS,
-            end_ns=self.PERPL_MODIFY_END_NS,
+            start_ns=self.PERPL_AMEND_START_NS,
+            end_ns=self.PERPL_AMEND_END_NS,
             output=output,
             simulator=SimulatorConfig(
                 "PERPL.MONAUSDP",
                 submit_latency_to_md_ms=400,
                 cancel_latency_to_md_ms=400,
-                modify_latency_to_md_ms=800,
+                amend_latency_to_md_ms=800,
             ),
             instruments=["PERPL.MONAUSDP", "COINBASE.MONUSD"],
             tick_sizes={"PERPL.MONAUSDP": 0.000001},

@@ -1,3 +1,6 @@
+mod cancel;
+
+use crate::order::CancelRequestTimes;
 use crate::transitions::{
     apply_accepted, apply_cancel_accepted, apply_cancel_rejected, apply_expired, apply_fill,
     apply_left_book, apply_rejected, validate_positive_finite,
@@ -109,6 +112,16 @@ impl OrderManager {
         self.orders.get(internal_order_id)
     }
 
+    pub fn record_quote_breakdown(
+        &mut self,
+        internal_order_id: &InternalOrderId,
+        breakdown: monte_core::strategy_telemetry::QuoteBreakdown,
+    ) {
+        if let Some(order) = self.orders.get_mut(internal_order_id) {
+            order.quote_breakdown = Some(Box::new(breakdown));
+        }
+    }
+
     pub fn resting_orders_for(
         &self,
         actor_id: &ActorId,
@@ -122,7 +135,7 @@ impl OrderManager {
 
     /// This strategy's orders on `instrument` that the venue's book shows:
     /// accepted good-til-cancelled orders not yet filled, cancelled, or
-    /// expired, including one whose cancel or modify the venue has not
+    /// expired, including one whose cancel or amend the venue has not
     /// answered. A submit the venue has not acknowledged is not on it yet.
     pub fn orders_on_venue_book<'a>(
         &'a self,
@@ -245,7 +258,7 @@ impl OrderManager {
                             &mut undo_log,
                         )?);
                     }
-                    OrderIntent::ModifyLimit {
+                    OrderIntent::AmendLimit {
                         actor_id,
                         instrument,
                         side,
@@ -339,6 +352,9 @@ impl OrderManager {
             OrderRequest::Cancel(cancel) => {
                 if let Some(order) = self.orders.get_mut(&cancel.internal_order_id)
                     && order.replaced_by.is_none()
+                    && order
+                        .cancel_request_times
+                        .is_none_or(|times| times.first == cancel.timestamp)
                 {
                     revert_pending_cancel_status(order);
                 }
@@ -383,11 +399,13 @@ impl OrderManager {
                     internal_order_id,
                     status,
                     updated_timestamp,
+                    cancel_request_times,
                     replaced_by,
                 } => {
                     if let Some(order) = self.orders.get_mut(&internal_order_id) {
                         order.status = status;
                         order.updated_timestamp = updated_timestamp;
+                        order.cancel_request_times = cancel_request_times;
                         order.replaced_by = replaced_by;
                     }
                 }
@@ -465,6 +483,9 @@ impl OrderManager {
                 }
                 OrderEvent::Expired { timestamp, .. } => apply_expired(order, *timestamp)?,
             };
+            if order.quote_breakdown.is_some() && !order.is_open() {
+                order.quote_breakdown = None;
+            }
             if !was_ended_unfilled && is_pruned_status(order.status) {
                 self.ended_unfilled
                     .push_back((event.timestamp(), internal_order_id.clone()));
@@ -567,6 +588,8 @@ impl OrderManager {
             status: OrderStatus::PendingSubmit,
             created_timestamp: timestamp,
             updated_timestamp: timestamp,
+            quote_breakdown: None,
+            cancel_request_times: None,
             parent_internal_order_id,
             replaced_by: None,
             fill_ids: BTreeSet::new(),
@@ -607,9 +630,9 @@ impl OrderManager {
         let Some(internal_order_id) = self
             .resting_order_ids(actor_id, instrument)
             .find(|internal_order_id| {
-                self.orders
-                    .get(*internal_order_id)
-                    .is_some_and(|order| order.side == side && self.is_cancelable(order))
+                self.orders.get(*internal_order_id).is_some_and(|order| {
+                    order.side == side && self.can_request_cancel(order, timestamp)
+                })
             })
             .cloned()
         else {
@@ -633,7 +656,7 @@ impl OrderManager {
         };
         if &order.actor_id != actor_id
             || &order.instrument != instrument
-            || !self.is_cancelable(order)
+            || !self.can_request_cancel(order, timestamp)
         {
             return Ok(None);
         }
@@ -661,7 +684,25 @@ impl OrderManager {
             .find(|internal_order_id| {
                 self.orders
                     .get(*internal_order_id)
-                    .is_some_and(|order| order.side == side && self.is_replaceable(order))
+                    .is_some_and(|order| {
+                        if order.side != side || !self.is_replaceable(order) {
+                            return false;
+                        }
+                        if order.status != OrderStatus::PendingSubmit
+                            || !instrument.as_str().starts_with("ASTER.")
+                        {
+                            return true;
+                        }
+                        order.parent_internal_order_id.as_ref()
+                            .and_then(|id| self.orders.get(id))
+                            .is_some_and(|parent| {
+                                parent.filled_quantity == 0.0
+                                    && monte_core::venue_capabilities::aster_outward_chain(
+                                        side, (parent.price, parent.remaining_quantity),
+                                        (order.price, order.quantity), (price, quantity),
+                                    )
+                            })
+                    })
             })
             .cloned()
         else {
@@ -684,7 +725,7 @@ impl OrderManager {
             .filter(|internal_order_id| {
                 self.orders
                     .get(*internal_order_id)
-                    .is_some_and(|order| self.is_cancelable(order))
+                    .is_some_and(|order| self.can_request_cancel(order, timestamp))
             })
             .cloned()
             .collect::<Vec<_>>();
@@ -695,48 +736,7 @@ impl OrderManager {
             .collect()
     }
 
-    fn cancel_by_id(
-        &mut self,
-        internal_order_id: &InternalOrderId,
-        timestamp: Timestamp,
-        undo_log: &mut Vec<OrderUndo>,
-    ) -> Result<OrderRequest, OrderManagerError> {
-        let cancel_identifier = self
-            .orders
-            .get(internal_order_id)
-            .map(|order| self.cancel_identifier_for(&order.instrument))
-            .ok_or_else(|| OrderManagerError::UnknownOrder(internal_order_id.clone()))?;
-
-        let order = self
-            .orders
-            .get_mut(internal_order_id)
-            .ok_or_else(|| OrderManagerError::UnknownOrder(internal_order_id.clone()))?;
-
-        if !order.is_cancelable_with(cancel_identifier) {
-            return Err(OrderManagerError::InvalidTransition {
-                internal_order_id: internal_order_id.clone(),
-                status: order.status,
-                event: "cancel",
-            });
-        }
-
-        undo_log.push(OrderUndo::RestoreOrder {
-            internal_order_id: order.internal_order_id.clone(),
-            status: order.status,
-            updated_timestamp: order.updated_timestamp,
-            replaced_by: order.replaced_by.clone(),
-        });
-        order.status = if order.status == OrderStatus::PendingSubmit {
-            OrderStatus::PendingSubmitAndCancel
-        } else {
-            OrderStatus::PendingCancel
-        };
-        order.updated_timestamp = timestamp;
-
-        Ok(OrderRequest::Cancel(cancel_request(order, timestamp)))
-    }
-
-    /// A modify: the resting parent goes to `PendingCancel` and a new order,
+    /// An amend: the resting parent goes to `PendingCancel` and a new order,
     /// which names the parent, goes to `PendingSubmit`.
     fn replace_by_id(
         &mut self,
@@ -765,9 +765,10 @@ impl OrderManager {
             internal_order_id: parent.internal_order_id.clone(),
             status: parent.status,
             updated_timestamp: parent.updated_timestamp,
+            cancel_request_times: parent.cancel_request_times,
             replaced_by: parent.replaced_by.clone(),
         });
-        // A pipelined modify replaces an order whose own modify is unanswered:
+        // A pipelined amend replaces an order whose own amend is unanswered:
         // it is cancelled before its ack, as a cancel of a pending submit is.
         parent.status = if parent.status == OrderStatus::PendingSubmit {
             OrderStatus::PendingSubmitAndCancel
@@ -815,29 +816,29 @@ impl OrderManager {
     /// A replace cancels its parent, so the parent must be cancelable too: a
     /// venue that cancels by venue order ID needs the ack first.
     ///
-    /// On a venue that pipelines modifies (the venue capability table), the
-    /// new order of a modify can be modified again before the venue answers:
-    /// the venue applies the second modify to whichever order the first one
+    /// On a venue that pipelines amends (the venue capability table), the
+    /// new order of an amend can be amended again before the venue answers:
+    /// the venue applies the second amend to whichever order the first one
     /// left, as long as that chain still leads to an order on the book (see
     /// [`Self::chain_reaches_the_book`]). Any other order must be resting.
     fn is_replaceable(&self, order: &LiveOrder) -> bool {
-        let modifiable = order.is_modifiable()
+        let amendable = order.is_amendable()
             || (order.status == OrderStatus::PendingSubmit
                 && order.order_type == OrderType::Limit
                 && order.time_in_force == TimeInForce::Gtc
-                && venue_capabilities_for_instrument(&order.instrument).pipelines_modifies()
+                && venue_capabilities_for_instrument(&order.instrument).pipelines_amends()
                 && self.chain_reaches_the_book(order));
-        modifiable && self.is_cancelable(order)
+        amendable && self.is_cancelable(order)
     }
 
-    /// Whether the unanswered modifies `order` ends still lead to an order on
+    /// Whether the unanswered amends `order` ends still lead to an order on
     /// the book: walking up through parents the venue has not answered, the
-    /// first answered one is still resting (with its own modify in flight, or
+    /// first answered one is still resting (with its own amend in flight, or
     /// not).
     ///
     /// Once that order has filled, been rejected, or otherwise left the book,
-    /// the modify naming it fails, and so does every modify chained on that
-    /// one: each names an order that never rests. Modifying the newest of
+    /// the amend naming it fails, and so does every amend chained on that
+    /// one: each names an order that never rests. Amending the newest of
     /// them again only adds another reject, and in a fast market an Actor
     /// requoting on every update can extend such a chain until the strategy
     /// stops on its reject limit. So the chain is left to fail; once its
@@ -850,6 +851,12 @@ impl OrderManager {
             };
             match ancestor.status {
                 OrderStatus::PendingSubmit | OrderStatus::PendingSubmitAndCancel => {
+                    // A pending ancestor already represents the second outstanding change.
+                    if venue_capabilities_for_instrument(&order.instrument).amend_pipelining
+                        == monte_core::venue_capabilities::AmendPipelining::Two
+                    {
+                        return false;
+                    }
                     parent = ancestor.parent_internal_order_id.as_ref();
                 }
                 OrderStatus::Resting | OrderStatus::PendingCancel => return true,
@@ -947,6 +954,7 @@ enum OrderUndo {
         internal_order_id: InternalOrderId,
         status: OrderStatus,
         updated_timestamp: Timestamp,
+        cancel_request_times: Option<CancelRequestTimes>,
         replaced_by: Option<InternalOrderId>,
     },
 }
@@ -1015,8 +1023,8 @@ fn resting_order_from_live_order(order: &LiveOrder) -> RestingOrder {
 
 /// An order's status as actors see it. Actors do not distinguish a cancel
 /// sent before the submit's ack from any other pending cancel, nor an order
-/// waiting for the fill its cancel was refused for: both are leaving the book
-/// and cannot be cancelled again.
+/// waiting for the fill its cancel was refused for. The manager distinguishes
+/// these when deciding whether a venue can send another cancel.
 pub fn actor_order_status(status: OrderStatus) -> ActorOrderStatus {
     match status {
         OrderStatus::PendingSubmit => ActorOrderStatus::PendingSubmit,

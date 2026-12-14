@@ -11,6 +11,7 @@ name = "live_viewer"
 path = "src/main.rs"
 
 [dependencies]
+rusqlite = { version = "0.37", features = ["bundled"] }
 monte-core.workspace = true
 monte-engine.workspace = true
 monte-market-data.workspace = true

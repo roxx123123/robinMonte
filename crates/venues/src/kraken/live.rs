@@ -308,7 +308,7 @@ impl Session {
             }
             WorkerCommand::Replace(request) => {
                 let reason = RejectReason::InvalidOrder(
-                    "Kraken spot adapter does not support native modify".to_owned(),
+                    "Kraken spot adapter does not support native amend".to_owned(),
                 );
                 let events = WorkerCommand::Replace(request).rejected(now, reason);
                 self.output.emit_all(events);

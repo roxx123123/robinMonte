@@ -548,3 +548,89 @@ fn invalid_pnl_mark_pause_cancels_resting_orders_when_empty_snapshot_unseeds_fee
             .all(|record| record.trigger_type == ActionTriggerType::MarketData)
     );
 }
+
+#[test]
+fn guarded_reference_cancels_resting_quotes_when_silent_or_unseeded() {
+    let config = StrategyConfig::from_json(
+        r#"{
+        "actors":[{"id":"Quoter:test","type":"Quoter","valuation":"GuardedReference:test",
+        "instrument":"KURU1.MONUSDC","quantity":1000,"iterations_widen":50,"iterations_max":100,
+        "baseline_edge_bps":2,"prop_skew_entry":0.5,"prop_skew_exit":0.25,"prop_maintain":0.3}],
+        "signals":[{"id":"Midpoint:mark","type":"Midpoint","instrument":"KURU1.MONUSDC"},
+        {"id":"GuardedReference:test","type":"GuardedReference","instrument":"KURU1.MONUSDC",
+        "reference":"BINANCE.MONUSDTP","span":120,"alpha":0,"max_local_age_ms":1500,
+        "max_reference_age_ms":2000,"max_abs_basis_bps":35,"max_basis_deviation_bps":20,
+        "max_fv_deviation_bps":15,"basis_warmup_seconds":2}],
+        "feeds":[{"instrument":"KURU1.MONUSDC"},{"instrument":"BINANCE.MONUSDTP"}],
+        "native_bbo_feeds":["BINANCE.MONUSDTP"],"pnl_mark_signal":"Midpoint:mark",
+        "pnl_monitor_params":{"drawdown_reduce":500,"drawdown_shutdown":1500}
+    }"#,
+    )
+    .unwrap();
+    for empty in [false, true] {
+        let mut engine = StrategyEngine::from_config(
+            &config,
+            &RuntimeBuildOptions::new(0.01),
+            &SignalRegistry::with_builtins(),
+        )
+        .unwrap();
+        for instrument in ["KURU1.MONUSDC", "BINANCE.MONUSDTP"] {
+            engine
+                .on_market_data_packet(MarketDataPacket::book_snapshot(BookSnapshot::new(
+                    1,
+                    instrument,
+                    vec![FeedBookLevel::aggregate(99., 10000.)],
+                    vec![FeedBookLevel::aggregate(101., 10000.)],
+                )))
+                .unwrap();
+        }
+        let clocks = &[monte_signals::GUARD_INTERVAL_NS];
+        assert_eq!(
+            submits(&engine.on_time_clock(100_000_000, clocks).unwrap()),
+            0
+        );
+        let quote = engine.on_time_clock(1_000_000_000, clocks).unwrap();
+        assert_eq!(submits(&quote), 2);
+        accept_all_submits(&mut engine, &quote, 1_000_000_001);
+        let hold = if empty {
+            engine
+                .on_market_data_packet(empty_snapshot(1_100_000_000, "BINANCE.MONUSDTP"))
+                .unwrap()
+        } else {
+            engine.on_time_clock(1_600_000_000, clocks).unwrap()
+        };
+        assert_eq!(cancels(&hold), 2);
+        assert_eq!(submits(&hold), 0);
+        for request in hold.order_requests {
+            let OrderRequest::Cancel(cancel) = request else {
+                panic!("unexpected non-cancel")
+            };
+            engine
+                .on_order_event(OrderEvent::CancelAccepted {
+                    timestamp: 1_700_000_000,
+                    internal_order_id: cancel.internal_order_id,
+                    transaction_hash: None,
+                })
+                .unwrap();
+        }
+        for instrument in ["KURU1.MONUSDC", "BINANCE.MONUSDTP"] {
+            let reseed = engine
+                .on_market_data_packet(MarketDataPacket::book_snapshot(BookSnapshot::new(
+                    1_900_000_000,
+                    instrument,
+                    vec![FeedBookLevel::aggregate(99., 10000.)],
+                    vec![FeedBookLevel::aggregate(101., 10000.)],
+                )))
+                .unwrap();
+            assert_eq!(submits(&reseed), 0);
+        }
+        assert_eq!(
+            submits(&engine.on_time_clock(2_000_000_000, clocks).unwrap()),
+            0
+        );
+        assert_eq!(
+            submits(&engine.on_time_clock(3_000_000_000, clocks).unwrap()),
+            2
+        );
+    }
+}

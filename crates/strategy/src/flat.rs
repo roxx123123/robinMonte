@@ -34,7 +34,7 @@ impl StrategyRuntime {
 
     /// `None` unless no instrument has a position a reducing order could
     /// trade: each is 0, or less than one step of the venue's size grid, or
-    /// worth less than its minimum order at its PnL mark. A position on an
+    /// worth less than its reduce-only minimum at its PnL mark. A position on an
     /// instrument with no mark is never flat. Otherwise each nonzero
     /// leftover, described for the mode change, so a strategy that stops
     /// with a position says why.
@@ -47,7 +47,9 @@ impl StrategyRuntime {
             if position == 0.0 {
                 continue;
             }
-            let rules = self.order_rules_for_instrument(instrument);
+            let rules = self
+                .order_rules_for_instrument(instrument)
+                .for_reduce_only(instrument);
             let quantity = rules.on_grid(position.abs());
             if quantity <= 0.0 {
                 let step = rules.size_units.map_or(0.0, |units| 1.0 / units);

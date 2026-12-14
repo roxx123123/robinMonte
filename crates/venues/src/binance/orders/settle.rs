@@ -82,8 +82,8 @@ impl BinanceOrders {
 
     /// Record what recovery's order query showed for `internal_order_id`,
     /// and return the order to settle it as. A USD-M parent whose in-place
-    /// modify was in flight is the child's once the query shows Binance
-    /// applied it: a total above the parent's could only come from the modify,
+    /// amend was in flight is the child's once the query shows Binance
+    /// applied it: a total above the parent's could only come from the amend,
     /// and its fills, possibly past the parent's size, then go to the child.
     pub(crate) fn resolve_rest_status(
         &mut self,
@@ -101,10 +101,10 @@ impl BinanceOrders {
                 .get(internal_order_id)
                 .is_some_and(|parent| total > parent.quantity_steps)
         });
-        match self.in_flight_modify_child(internal_order_id) {
+        match self.in_flight_amend_child(internal_order_id) {
             Some(child_id) if applied => {
                 let stamp = Stamp::from_ms(status.update_time_ms, now_ns);
-                let events = self.transfer_modified_order(
+                let events = self.transfer_amended_order(
                     internal_order_id,
                     &child_id,
                     Some(status.order_id),
@@ -167,7 +167,7 @@ impl BinanceOrders {
                         "FILLED" => {
                             // Trade settlement ran first, so a fill that
                             // completed the order already ended it. Reaching
-                            // here, no fill said so (a modify the reconnect
+                            // here, no fill said so (an amend the reconnect
                             // hid shrank the order), and nothing else will:
                             // end it now.
                             order.terminal = true;
@@ -190,7 +190,7 @@ impl BinanceOrders {
                             };
                             events.push(stamp.event(event));
                             child_reject_reason = Some(RejectReason::NotSent(
-                                "modify interrupted by reconnect".to_owned(),
+                                "amend interrupted by reconnect".to_owned(),
                             ));
                         }
                         "CANCELED" => {
@@ -213,7 +213,7 @@ impl BinanceOrders {
                             };
                             events.push(stamp.event(event));
                             child_reject_reason = Some(RejectReason::NotSent(
-                                "modify interrupted by reconnect".to_owned(),
+                                "amend interrupted by reconnect".to_owned(),
                             ));
                         }
                         "EXPIRED" | "EXPIRED_IN_MATCH" => {
@@ -225,7 +225,7 @@ impl BinanceOrders {
                                 transaction_hash: None,
                             }));
                             child_reject_reason = Some(RejectReason::NotSent(
-                                "modify interrupted by reconnect".to_owned(),
+                                "amend interrupted by reconnect".to_owned(),
                             ));
                         }
                         "REJECTED" => {

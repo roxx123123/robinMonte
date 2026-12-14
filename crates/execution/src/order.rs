@@ -1,3 +1,4 @@
+use monte_core::strategy_telemetry::QuoteBreakdown;
 use monte_core::{
     ActorId, InstrumentId, InternalOrderId, OrderType, Side, StrategyId, TimeInForce, Timestamp,
     VenueOrderId,
@@ -17,7 +18,7 @@ pub enum OrderStatus {
     PendingSubmitAndCancel,
     /// Off the book: the venue refused its cancel because it already filled
     /// (`ORDER_ALREADY_FILLED_REASON`), and that fill has not arrived yet.
-    /// It cannot be cancelled or modified, and its fills still apply.
+    /// It cannot be cancelled or amended, and its fills still apply.
     PendingFill,
     Canceled,
     Rejected,
@@ -56,13 +57,21 @@ pub struct LiveOrder {
     pub status: OrderStatus,
     pub created_timestamp: Timestamp,
     pub updated_timestamp: Timestamp,
-    /// The order this one replaces: a modify cancels the parent and submits
+    pub quote_breakdown: Option<Box<QuoteBreakdown>>,
+    pub(crate) cancel_request_times: Option<CancelRequestTimes>,
+    /// The order this one replaces: an amend cancels the parent and submits
     /// this order in one venue request.
     pub parent_internal_order_id: Option<InternalOrderId>,
-    /// The order replacing this one, while a modify of it is outstanding. A
-    /// rejected cancel clears it: that modify failed and left this one resting.
+    /// The order replacing this one, while an amend of it is outstanding. A
+    /// rejected cancel clears it: that amend failed and left this one resting.
     pub replaced_by: Option<InternalOrderId>,
     pub(crate) fill_ids: BTreeSet<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CancelRequestTimes {
+    pub(crate) first: Timestamp,
+    pub(crate) last: Timestamp,
 }
 
 impl LiveOrder {
@@ -97,7 +106,7 @@ impl LiveOrder {
         }
     }
 
-    pub fn is_modifiable(&self) -> bool {
+    pub fn is_amendable(&self) -> bool {
         self.status == OrderStatus::Resting
             && self.order_type == OrderType::Limit
             && self.time_in_force == TimeInForce::Gtc

@@ -1,5 +1,6 @@
 use crate::config::ViewerConfig;
 use crate::control::send_strategy_control;
+use crate::layout;
 use crate::state::{SharedState, sse_event};
 use crate::ui::{INDEX_HTML, index_html_from_source, render_index_html};
 use anyhow::{Context, Result, bail};
@@ -125,6 +126,50 @@ pub(crate) fn handle_http_client_with_bound_ip(
             );
         }
     };
+    let account = config.layouts.as_ref().and_then(|store| {
+        store.verified_account(&request.layout_accounts, &request.layout_tokens)
+    });
+    let layout_path = config.layouts.as_ref().zip(account).map(|(store, account)| store.account_path(account));
+    let trade_access = config.trade_access.as_ref().filter(|access| {
+        !config.read_only && account == Some(access.account.as_str())
+    });
+    let trade_lock = trade_access.and(layout_path.as_ref()).map(|path| path.with_extension("read-only"));
+    let trading = trade_lock.as_deref().is_some_and(crate::trade_access::TradeAccess::allows);
+    if matches!(request.path.as_str(), "/trade-mode/unlock" | "/trade-mode/lock") {
+        let unlock = request.path == "/trade-mode/unlock";
+        if request.method == "POST" && request.trade_intent
+            && (!unlock || request.password_verified)
+            && let Some(lock) = trade_lock.as_deref()
+        {
+            crate::trade_access::TradeAccess::set_locked(lock, !unlock)?;
+            return send_response_with_headers(
+                &mut stream, "204 No Content", "text/plain; charset=utf-8", b"", "Cache-Control: no-store\r\n",
+            );
+        }
+        return send_response(&mut stream, "403 Forbidden", "text/plain; charset=utf-8", b"forbidden\n");
+    }
+    if request.path == "/layout" {
+        let (status, body) = match (request.method.as_str(), layout_path.as_deref()) {
+            ("POST", Some(path)) if request.layout_write => {
+                if !layout::valid_query(&request.body) {
+                    ("400 Bad Request", "invalid layout\n")
+                } else if let Err(error) = layout::save(path, &request.body) {
+                    eprintln!("LiveViewer layout error: {error:#}");
+                    ("500 Internal Server Error", "could not save layout\n")
+                } else {
+                    ("204 No Content", "")
+                }
+            }
+            ("POST", _) => ("403 Forbidden", "forbidden\n"),
+            _ => ("405 Method Not Allowed", "method not allowed\n"),
+        };
+        return send_response(
+            &mut stream,
+            status,
+            "text/plain; charset=utf-8",
+            body.as_bytes(),
+        );
+    }
     if request.method == "OPTIONS" {
         let preflight_headers = format!(
             "{cors_headers}Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Accept, Content-Type, X-Control-Token\r\nAccess-Control-Max-Age: 600\r\n"
@@ -142,6 +187,8 @@ pub(crate) fn handle_http_client_with_bound_ip(
             "/strategy-control" => {
                 let forbidden_message = if config.read_only {
                     Some("strategy control is disabled: the viewer runs with --read-only")
+                } else if config.trade_access.is_some() {
+                    (!(trading && request.trade_intent)).then_some("trading mode is locked")
                 } else if !control_token_matches(
                     config.control_token.as_deref(),
                     request.control_token.as_deref(),
@@ -207,26 +254,46 @@ pub(crate) fn handle_http_client_with_bound_ip(
     } else {
         None
     };
-    match request.path.as_str() {
-        "/" | "/index.html"
-            if request.query.is_empty() && config.default_query.is_some() =>
-        {
-            let query = config.default_query.as_deref().unwrap();
+    if matches!(request.path.as_str(), "/" | "/index.html") {
+        let saved = match layout_path.as_deref().map(layout::load).transpose() {
+            Ok(saved) => saved.flatten(),
+            Err(error) => {
+                eprintln!("LiveViewer layout error: {error:#}");
+                None
+            }
+        };
+        let preferred = saved.as_deref().or_else(|| {
+            config.default_query.as_deref().filter(|_| request.query.is_empty())
+        });
+        if let Some(query) = preferred.filter(|query| *query != request.query) {
             let location = format!("Location: /?{query}\r\n");
-            send_response_with_headers(
+            return send_response_with_headers(
                 &mut stream,
                 "302 Found",
                 "text/plain; charset=utf-8",
                 b"",
                 &location,
-            )
+            );
         }
+    }
+    let can_save_layout = layout_path.is_some();
+    let read_only = config.read_only || (config.trade_access.is_some() && !trading);
+    let trade_account = trade_access.map(|access| access.account.as_str());
+    match request.path.as_str() {
         "/" | "/index.html" if config.ui_from_source => match index_html_from_source() {
             Ok(page) => send_response(
                 &mut stream,
                 "200 OK",
                 "text/html; charset=utf-8",
-                render_index_html(&page, config.read_only, embedded_control_token).as_bytes(),
+                render_index_html(
+                    &page,
+                    read_only,
+                    embedded_control_token,
+                    can_save_layout,
+                    trade_account,
+                    &config.restart_units,
+                )
+                .as_bytes(),
             ),
             Err(error) => send_response(
                 &mut stream,
@@ -239,7 +306,15 @@ pub(crate) fn handle_http_client_with_bound_ip(
             &mut stream,
             "200 OK",
             "text/html; charset=utf-8",
-            render_index_html(&INDEX_HTML, config.read_only, embedded_control_token).as_bytes(),
+            render_index_html(
+                &INDEX_HTML,
+                read_only,
+                embedded_control_token,
+                can_save_layout,
+                trade_account,
+                &config.restart_units,
+            )
+            .as_bytes(),
         ),
         "/state.json" => {
             let body = serde_json::to_vec(&shared.snapshot())?;
@@ -264,7 +339,30 @@ pub(crate) fn handle_http_client_with_bound_ip(
         }
         "/strategy-history" => {
             let strategy_id = query_param(&request.query, "strategy_id").unwrap_or_default();
-            let body = serde_json::to_vec(&shared.strategy_history(&strategy_id))?;
+            let body = if let Some(path) = std::env::var_os("MONTE_STRATEGY_HISTORY_DB") {
+                let arg = |key| query_param(&request.query, key).and_then(|v| v.parse::<i64>().ok());
+                let history = if let Some(window) = query_param(&request.query,"window") {
+                    let cursor = query_param(&request.query,"cursor").and_then(|s| {
+                        let (run,seq)=s.split_once(':')?;
+                        Some((run.parse().ok()?,seq.parse().ok()?))
+                    });
+                    crate::archive::window::read(std::path::Path::new(&path), &strategy_id, &window,
+                        (crate::state::unix_time_ms() * 1_000_000) as i64, arg("end_ms"), cursor)
+                } else {
+                    crate::archive::read(std::path::Path::new(&path), &strategy_id,
+                    &query_param(&request.query,"session").unwrap_or_default(), arg("end_ms"),
+                    arg("hours").unwrap_or(24), arg("before").unwrap_or(i64::MAX))
+                };
+                match history {
+                    Ok(history) => serde_json::to_vec(&history)?,
+                    Err(e) => {
+                        eprintln!("strategy history read: {e}");
+                        return send_response(&mut stream,"503 Service Unavailable","text/plain",b"history unavailable");
+                    }
+                }
+            } else {
+                serde_json::to_vec(&shared.strategy_history(&strategy_id))?
+            };
             send_response_with_headers(
                 &mut stream,
                 "200 OK",
@@ -303,6 +401,11 @@ struct HttpRequest {
     hosts: Vec<String>,
     origins: Vec<String>,
     control_token: Option<String>,
+    layout_accounts: Vec<String>,
+    layout_tokens: Vec<String>,
+    layout_write: bool,
+    trade_intent: bool,
+    password_verified: bool,
     stream_encoding: StreamEncoding,
     body: Vec<u8>,
 }
@@ -327,6 +430,11 @@ impl HttpRequest {
         let mut hosts = Vec::new();
         let mut origins = Vec::new();
         let mut control_token = None;
+        let mut layout_accounts = Vec::new();
+        let mut layout_tokens = Vec::new();
+        let mut layout_write = false;
+        let mut trade_intent = false;
+        let mut password_verified = false;
         let mut stream_encoding = StreamEncoding::Identity;
         let mut content_length = 0_usize;
         loop {
@@ -344,6 +452,18 @@ impl HttpRequest {
                     origins.push(value.trim().to_owned());
                 } else if name.eq_ignore_ascii_case("x-control-token") {
                     control_token = Some(value.trim().to_owned());
+                } else if name.eq_ignore_ascii_case("x-live-viewer-account") {
+                    layout_accounts.push(value.trim().to_owned());
+                } else if name.eq_ignore_ascii_case("x-live-viewer-layout-token") {
+                    layout_tokens.push(value.trim().to_owned());
+                } else if name.eq_ignore_ascii_case("x-live-viewer-layout-write") {
+                    // A cross-origin browser request cannot send this header
+                    // because /layout does not allow CORS preflights.
+                    layout_write = value.trim() == "1";
+                } else if name.eq_ignore_ascii_case("x-live-viewer-trade-intent") {
+                    trade_intent = value.trim() == "1";
+                } else if name.eq_ignore_ascii_case("x-live-viewer-password-verified") {
+                    password_verified = value.trim() == "1";
                 } else if name.eq_ignore_ascii_case("accept-encoding") {
                     stream_encoding = StreamEncoding::negotiate(value);
                 } else if name.eq_ignore_ascii_case("content-length") {
@@ -371,6 +491,11 @@ impl HttpRequest {
             hosts,
             origins,
             control_token,
+            layout_accounts,
+            layout_tokens,
+            layout_write,
+            trade_intent,
+            password_verified,
             stream_encoding,
             body,
         })

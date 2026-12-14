@@ -1,3 +1,5 @@
+mod quoter_controls;
+
 use crate::{
     DEFAULT_PNL_VALUATION_RESUME_DELAY_SECONDS, DrawdownParams, StrategyBuildError, StrategyState,
     SubmitRejectPolicyConfig,
@@ -707,38 +709,7 @@ impl StrategyRuntime {
                 },
                 None => continue,
             };
-            // A configured side valuation with no snapshot is invalid, so
-            // that side cancels rather than falling back to `valuation`.
-            let side_fair_value = |signal_id: &Option<SignalId>| {
-                signal_id.as_ref().map(|signal_id| {
-                    snapshot_for(signal_id).unwrap_or(SignalSnapshot {
-                        value: monte_signals::SignalValue::Number(f64::NAN),
-                        is_valid: false,
-                    })
-                })
-            };
-            let ctx = ActorContext {
-                instrument_position: self.position_for_instrument(&slot.instrument),
-                global_position: self.global_position_for_slot(slot),
-                mode: self.state.mode,
-                fair_value,
-                bid_fair_value: side_fair_value(&slot.bid_valuation),
-                ask_fair_value: side_fair_value(&slot.ask_valuation),
-                book,
-                tick_size: slot.tick_size,
-                order_rules: slot.order_rules,
-                can_cancel_pending_submit: slot.can_cancel_pending_submit,
-                resting_orders: Cow::Borrowed(&slot.resting_orders),
-                in_flight_ioc: slot.in_flight_ioc,
-                submits_muted: self
-                    .submit_muted_venues
-                    .contains(crate::rate_limit_backoff::venue_of(&slot.instrument)),
-                side_submits_muted: self
-                    .submit_muted_sides
-                    .get(&(slot.actor.id().clone(), slot.instrument.clone()))
-                    .copied()
-                    .unwrap_or([false, false]),
-            };
+            let ctx = self.actor_context(slot, book, fair_value, &snapshot_for);
 
             for intent in actor_intents(slot, &ctx) {
                 let Some(intent) = self.gate_intent(intent, Some(&ctx.book)) else {
@@ -750,6 +721,51 @@ impl StrategyRuntime {
                     intents.push(intent);
                 }
             }
+        }
+    }
+
+    pub(crate) fn actor_context<'a>(
+        &self,
+        slot: &'a ActorSlot,
+        book: Cow<'a, BookEvent>,
+        fair_value: SignalSnapshot,
+        snapshot_for: impl Fn(&SignalId) -> Option<SignalSnapshot>,
+    ) -> ActorContext<'a> {
+        // A configured side valuation with no snapshot is invalid, so
+        // that side cancels rather than falling back to `valuation`.
+        let side_fair_value = |signal_id: &Option<SignalId>| {
+            signal_id.as_ref().map(|signal_id| {
+                snapshot_for(signal_id).unwrap_or(SignalSnapshot {
+                    value: monte_signals::SignalValue::Number(f64::NAN),
+                    is_valid: false,
+                })
+            })
+        };
+        ActorContext {
+            instrument_position: self.position_for_instrument(&slot.instrument),
+            global_position: self.global_position_for_slot(slot),
+            mode: self.state.mode,
+            fair_value,
+            bid_fair_value: side_fair_value(&slot.bid_valuation),
+            ask_fair_value: side_fair_value(&slot.ask_valuation),
+            book,
+            tick_size: slot.tick_size,
+            order_rules: if self.state.mode == StrategyMode::ReducePosition {
+                slot.order_rules.for_reduce_only(&slot.instrument)
+            } else {
+                slot.order_rules
+            },
+            can_cancel_pending_submit: slot.can_cancel_pending_submit,
+            resting_orders: Cow::Borrowed(&slot.resting_orders),
+            in_flight_ioc: slot.in_flight_ioc,
+            submits_muted: self
+                .submit_muted_venues
+                .contains(crate::rate_limit_backoff::venue_of(&slot.instrument)),
+            side_submits_muted: self
+                .submit_muted_sides
+                .get(&(slot.actor.id().clone(), slot.instrument.clone()))
+                .copied()
+                .unwrap_or([false, false]),
         }
     }
 
@@ -787,7 +803,7 @@ impl StrategyRuntime {
                 | OrderIntent::CancelAllForActor { .. } => return Some(intent),
                 OrderIntent::SubmitLimit { .. }
                 | OrderIntent::SubmitIoc { .. }
-                | OrderIntent::ModifyLimit { .. } => return None,
+                | OrderIntent::AmendLimit { .. } => return None,
             },
             StrategyMode::ReducePosition => match intent {
                 OrderIntent::SubmitLimit {
@@ -800,7 +816,7 @@ impl StrategyRuntime {
                     side,
                     ..
                 }
-                | OrderIntent::ModifyLimit {
+                | OrderIntent::AmendLimit {
                     ref instrument,
                     side,
                     ..
@@ -840,7 +856,7 @@ impl StrategyRuntime {
                 quantity,
                 ..
             } => *quantity,
-            OrderIntent::ModifyLimit {
+            OrderIntent::AmendLimit {
                 side: Side::Sell,
                 quantity,
                 ..
@@ -858,7 +874,7 @@ impl StrategyRuntime {
         let position = self.position_for_instrument(&slot.instrument);
         if short_exposure(position, next_projected_sell_quantity) > max_short_position {
             return match intent {
-                OrderIntent::ModifyLimit {
+                OrderIntent::AmendLimit {
                     actor_id,
                     instrument,
                     side,
@@ -887,7 +903,7 @@ impl StrategyRuntime {
     }
 }
 
-/// Open sell quantity. A modify in flight lists its old and new orders, but
+/// Open sell quantity. An amend in flight lists its old and new orders, but
 /// at most one of them ends up resting, so the pair counts as the larger.
 fn working_sell_quantity_of(orders: &[RestingOrder]) -> f64 {
     let sells = || orders.iter().filter(|order| order.side == Side::Sell);
@@ -1365,7 +1381,7 @@ fn quoter_price_change_mode(mode: PriceChangeMode) -> QuoterPriceChangeMode {
         PriceChangeMode::CancelThenSubmit => QuoterPriceChangeMode::CancelThenSubmit,
         PriceChangeMode::CancelAndSubmit => QuoterPriceChangeMode::CancelAndSubmit,
         PriceChangeMode::SubmitThenCancel => QuoterPriceChangeMode::SubmitThenCancel,
-        PriceChangeMode::Modify => QuoterPriceChangeMode::Modify,
+        PriceChangeMode::Amend => QuoterPriceChangeMode::Amend,
     }
 }
 
@@ -1407,10 +1423,10 @@ fn quoter_levels(
                 "is required when num_levels is greater than 1",
             ));
         }
-        if price_change_mode == QuoterPriceChangeMode::Modify {
+        if price_change_mode == QuoterPriceChangeMode::Amend {
             return Err(invalid(
                 "price_change_mode",
-                "modify is not supported when num_levels is greater than 1",
+                "amend is not supported when num_levels is greater than 1",
             ));
         }
     }

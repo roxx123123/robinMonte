@@ -105,7 +105,7 @@ pub(crate) fn gate_price_collar(
         OrderIntent::SubmitLimit {
             instrument, price, ..
         }
-        | OrderIntent::ModifyLimit {
+        | OrderIntent::AmendLimit {
             instrument, price, ..
         } => (instrument, *price),
         OrderIntent::SubmitIoc {
@@ -137,7 +137,7 @@ pub(crate) fn gate_price_collar(
         Some(intent)
     } else {
         match intent {
-            OrderIntent::ModifyLimit {
+            OrderIntent::AmendLimit {
                 actor_id,
                 instrument,
                 side,

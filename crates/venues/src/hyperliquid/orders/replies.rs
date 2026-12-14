@@ -303,9 +303,9 @@ impl HyperliquidOrders {
                     self.on_cancel_status(*cloid, status_at(i), timestamp, events);
                 }
             }
-            Batch::Modify(pairs) => {
+            Batch::Amend(pairs) => {
                 for (i, (parent, child)) in pairs.iter().enumerate() {
-                    self.on_modify_status(*parent, *child, status_at(i), timestamp, events)?;
+                    self.on_amend_status(*parent, *child, status_at(i), timestamp, events)?;
                 }
             }
         }

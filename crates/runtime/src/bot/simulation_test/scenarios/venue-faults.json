@@ -1,5 +1,5 @@
 {
-  "description": "A Quoter in `modify` mode on a venue that is slow and unreliable: requests take 20 ms to 1 s, reports up to 300 ms more, a few submits are rejected, and the odd request lands seconds late, holding up later requests for the same order.",
+  "description": "A Quoter in `amend` mode on a venue that is slow and unreliable: requests take 20 ms to 1 s, reports up to 300 ms more, a few submits are rejected, and the odd request lands seconds late, holding up later requests for the same order.",
   "seed": 3,
   "run": {
     "start_ns": 1800000000000000000,
@@ -69,7 +69,7 @@
     "prop_skew_entry": 0.3,
     "prop_skew_exit": 0.15,
     "prop_maintain": 0.1,
-    "price_change_mode": "modify",
+    "price_change_mode": "amend",
     "post_only": true
   }
 }

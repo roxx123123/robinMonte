@@ -5,6 +5,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from monte.project_time import PROJECT_TIMEZONE
 from monte.fit_signals import FitSignal
 from monte.signals import Constant, LinearCombination, Signal
 
@@ -40,7 +41,7 @@ class TargetColumns:
 
     def preview_cols(self) -> list[str]:
         """Return source, future, and target columns useful for notebook previews."""
-        cols = ["datetime_utc", self.source_col]
+        cols = ["datetime_utc8", self.source_col]
         for seconds in self.future_cols_by_horizon:
             cols.extend(
                 [
@@ -148,7 +149,8 @@ def build_regression_features(
     """Build regression inputs and feature metadata from a labeled sample table frame."""
     import pandas as pd
 
-    regression_base_df = model_df[["timestamp", "datetime_utc", *target_cols]].copy()
+    regression_base_df = model_df[["timestamp", *target_cols]].copy()
+    regression_base_df.insert(1, "datetime_utc8", pd.to_datetime(model_df["timestamp"], unit="ns", utc=True).dt.tz_convert(PROJECT_TIMEZONE))
     feature_specs: OrderedDict[str, RegressionFeatureSpec] = OrderedDict()
     feature_signals: dict[str, Signal] = {}
 

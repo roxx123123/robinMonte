@@ -516,7 +516,7 @@ impl Session {
                     let events = cmd.rejected(
                         now,
                         RejectReason::InvalidOrder(
-                            "Coinbase spot order entry does not support native modify".to_owned(),
+                            "Coinbase spot order entry does not support native amend".to_owned(),
                         ),
                     );
                     self.output.answered_locally(&cmd);

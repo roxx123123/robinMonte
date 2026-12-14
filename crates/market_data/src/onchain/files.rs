@@ -1,11 +1,10 @@
 //! Immutable window files.
 use crate::avro_files::{
-    DAY_NS, dated_partition_dir, floor_to_utc_day_start, parse_avro_file_name,
+    DAY_NS, dated_partition_dir, partition_day_start, parse_avro_file_name,
     write_segment_spool_event,
 };
 use anyhow::{Context, Result, ensure};
 use apache_avro::{Codec, Reader, Schema, Writer, types::Value as AvroValue};
-use chrono::{Datelike, TimeZone, Utc};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
@@ -53,11 +52,7 @@ pub(crate) struct WindowFile<'a> {
 
 impl WindowFile<'_> {
     pub(crate) fn path(&self) -> PathBuf {
-        let date = Utc.timestamp_nanos(self.start_ns);
-        self.market_dir
-            .join(format!("{:04}", date.year()))
-            .join(format!("{:02}", date.month()))
-            .join(format!("{:02}", date.day()))
+        crate::avro_files::partition_dir(&self.market_dir, self.start_ns)
             .join(format!("{}_{}.avro", self.start_ns, self.end_ns))
     }
 }
@@ -363,7 +358,7 @@ mod tests {
             metadata: &[("exchange", "TEST".into())],
         };
         let path = publish(&file, Codec::Null, Some(&spool)).unwrap();
-        assert!(path.ends_with("2023/11/14/1699999200000000000_1700000100000000000.avro"));
+        assert!(path.ends_with("2023/11/15/1699999200000000000_1700000100000000000.avro"));
         // A restart republishing the same window: kept, announced again.
         publish(&file, Codec::Null, Some(&spool)).unwrap();
         assert_eq!(fs::read_dir(&spool).unwrap().count(), 2);
@@ -482,7 +477,7 @@ pub(crate) fn newest_event_block_before(
     let mut newest: Option<u64> = None;
     for dir in market_dirs {
         let partition = incremental_root.join(dir);
-        let mut day_ns = floor_to_utc_day_start(target_ns);
+        let mut day_ns = partition_day_start(target_ns);
         for _ in 0..=DERIVE_LOOKBACK_DAYS {
             if let Some(block) = newest_event_block_in_day(&partition, day_ns, target_ns)? {
                 newest = Some(newest.map_or(block, |seen: u64| seen.max(block)));

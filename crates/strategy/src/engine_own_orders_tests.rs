@@ -85,6 +85,50 @@ fn value(engine: &StrategyEngine, id: &str) -> f64 {
     }
 }
 
+#[test]
+fn quote_breakdown_uses_submission_book_and_only_lasts_while_the_order_is_open() {
+    let mut engine = engine(false);
+    engine.enable_quote_breakdowns();
+    let cycle = engine
+        .on_book_update(
+            "REF.MONUSDC",
+            BookUpdate::new(1, Side::Buy, 99.5, 0.0, 10.0),
+        )
+        .unwrap();
+    let [expires, unsent] = cycle.order_requests.as_slice() else {
+        panic!("expected two quote requests");
+    };
+    for request in [expires, unsent] {
+        let order = engine
+            .order_manager
+            .live_order(request.internal_order_id())
+            .unwrap();
+        let quote = order.quote_breakdown.as_ref().unwrap();
+        assert_eq!(quote.midpoint, 100.0);
+        assert_eq!(quote.fair_value, 100.25);
+        assert_eq!(quote.fair_value_bps, 25.0);
+        let explained = quote.fair_value_bps + quote.half_spread_bps + quote.price_grid_bps;
+        assert!((explained - (order.price - 100.0) * 100.0).abs() < 1e-9);
+    }
+    engine
+        .order_manager
+        .apply_order_event(OrderEvent::Expired {
+            timestamp: 2,
+            internal_order_id: expires.internal_order_id().clone(),
+            transaction_hash: None,
+        })
+        .unwrap();
+    let expired = engine
+        .order_manager
+        .live_order(expires.internal_order_id())
+        .unwrap();
+    assert!(expired.quote_breakdown.is_none());
+    engine.revert_unsent_requests(std::slice::from_ref(unsent));
+    assert!(
+        engine.order_manager.live_order(unsent.internal_order_id()).is_none()
+    );
+}
+
 /// Quotes off REF, then has the venue accept the bid and its book show it,
 /// alone at the best bid, returning the bid's price.
 fn rest_our_bid_alone_at_the_best_bid(engine: &mut StrategyEngine) -> f64 {

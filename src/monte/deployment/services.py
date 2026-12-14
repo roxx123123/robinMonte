@@ -55,7 +55,7 @@ DEFAULT_ENV_FILE = "/etc/monte/monte.env"
 DEFAULT_SEGMENT_SPOOL_ROOT = "/data/monte-segment-spool"
 DEFAULT_DIAGNOSTIC_SPOOL_ROOT = "/data/monte-diagnostic-spool"
 DEFAULT_SYNC_INTERVAL = "5min"
-DEFAULT_MANIFEST_EXPORT_ON_CALENDAR = "*-*-* 00:45:00 UTC"
+DEFAULT_MANIFEST_EXPORT_ON_CALENDAR = "*-*-* 00:45:00 Asia/Singapore"
 DEFAULT_AVRO_CODEC = "zstandard"
 DEFAULT_VIEWER_BIND = "127.0.0.1:8787"
 DEFAULT_VIEWER_NATS_URL = "nats://127.0.0.1:4222"
@@ -587,7 +587,7 @@ def manifest_export_script(config: DeploymentConfig) -> str:
             f"MARKET_DATA_ROOT={shlex.quote(config.market_data_root)}",
             f"CATALOG_ROOT={shlex.quote(config.catalog_root)}",
             remote_note,
-            'DATE="${MONTE_MANIFEST_DATE:-$(date -u -d yesterday +%F)}"',
+            'DATE="${MONTE_MANIFEST_DATE:-$(TZ=Asia/Singapore date -d yesterday +%F)}"',
             "",
             f'if [ -z "${{{DEFAULT_MARKET_DATA_SEGMENTS_DATABASE_URL_ENV}:-}}" ]; then',
             f"  echo {shlex.quote(DEFAULT_MARKET_DATA_SEGMENTS_DATABASE_URL_ENV + ' is not set; skipping manifest export')}",

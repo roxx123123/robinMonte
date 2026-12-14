@@ -68,9 +68,9 @@ pub(crate) fn apply_cancel_accepted(
 
 /// The cancel failed, so the order is back where it was before the cancel,
 /// unless it failed because the order already filled: then it is off the book
-/// and waits in `PendingFill` for that fill, so nothing cancels or modifies it
+/// and waits in `PendingFill` for that fill, so nothing cancels or amends it
 /// again. A cancel reject for an order that has already left the book changes
-/// nothing. A modify's cancel is the modify: failing it leaves this order no
+/// nothing. An amend's cancel is the amend: failing it leaves this order no
 /// longer being replaced.
 pub(crate) fn apply_cancel_rejected(
     order: &mut LiveOrder,

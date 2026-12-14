@@ -1,6 +1,7 @@
 """Preserve missing-segment events separately and retry them on each ingest run."""
 
-from datetime import datetime, timezone
+from datetime import datetime
+from monte.project_time import PROJECT_TIMEZONE
 import json
 from pathlib import Path
 
@@ -26,7 +27,7 @@ def preserve_missing_event(
         "event_path": str(target),
         "local_path": str(segment_path),
         "error": str(error),
-        "last_checked_at": datetime.now(timezone.utc).isoformat(),
+        "last_checked_at": datetime.now(PROJECT_TIMEZONE).isoformat(),
     }
     error_root = retry_root / "errors"
     error_root.mkdir(exist_ok=True)

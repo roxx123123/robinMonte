@@ -12,7 +12,7 @@ use crate::avro_files::{
 use crate::background_avro_writer::{BackgroundAvroWriter, BackgroundAvroWriterBackend};
 use anyhow::{Context, Result};
 use apache_avro::{Codec, Schema, Writer, types::Value};
-use chrono::{Datelike, TimeZone, Utc};
+use chrono::Utc;
 use std::{
     fs::{self, File, OpenOptions},
     io::BufWriter,
@@ -22,12 +22,7 @@ use std::{
 
 /// A market's dated window directory, `<base>/<market>/YYYY/MM/DD`.
 pub(crate) fn market_window_dir(base_dir: &Path, market: &str, timestamp_ns: i64) -> PathBuf {
-    let dt = Utc.timestamp_nanos(timestamp_ns);
-    base_dir
-        .join(market)
-        .join(format!("{:04}", dt.year()))
-        .join(format!("{:02}", dt.month()))
-        .join(format!("{:02}", dt.day()))
+    crate::avro_files::partition_dir(&base_dir.join(market), timestamp_ns)
 }
 
 /// What a venue has to say to open its own files.

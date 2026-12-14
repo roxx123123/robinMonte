@@ -8,6 +8,9 @@ pub use order_rules::OrderSizeRules;
 pub use quoter::{Quoter, QuoterPriceChangeMode};
 
 use monte_core::{ActorId, BookEvent, InstrumentId, InternalOrderId, Side, Timestamp};
+use monte_core::strategy_telemetry::{
+    QuoteBreakdown, QuoterControlsSnapshot, QuoterSettings, QuoterTuning,
+};
 use monte_signals::SignalSnapshot;
 use std::borrow::Cow;
 
@@ -84,7 +87,7 @@ pub struct RestingOrder {
     pub price: f64,
     pub quantity: f64,
     pub status: ActorOrderStatus,
-    /// For the new order of a modify, the order it replaces. Until the venue
+    /// For the new order of an amend, the order it replaces. Until the venue
     /// answers, both are listed, but at most one of them can end up resting.
     pub parent_internal_order_id: Option<InternalOrderId>,
 }
@@ -178,7 +181,7 @@ pub enum OrderIntent {
         quantity: f64,
         post_only: bool,
     },
-    ModifyLimit {
+    AmendLimit {
         actor_id: ActorId,
         instrument: InstrumentId,
         side: Side,
@@ -242,6 +245,33 @@ pub struct ActorOrderEvent {
 
 pub trait Actor {
     fn id(&self) -> &ActorId;
+    fn quote_breakdown(
+        &self,
+        _ctx: &ActorContext,
+        _side: Side,
+        _price: f64,
+    ) -> Option<QuoteBreakdown> {
+        None
+    }
+    fn quoter_controls(&self) -> Option<QuoterControlsSnapshot> {
+        None
+    }
+    fn set_quoter_controls(
+        &mut self,
+        _half_spread_bps: f64,
+        _fair_mid_offset_bps: f64,
+        _order_notional_limit: f64,
+        _max_position_notional: f64,
+    ) -> bool {
+        false
+    }
+    fn set_quoter_tuning(&mut self, _tuning: QuoterTuning) -> Result<(), String> {
+        Err("actor does not support quote tuning".into())
+    }
+
+    fn set_quoter_settings(&mut self, _settings: QuoterSettings) -> Result<(), String> {
+        Err("actor does not support quote settings".into())
+    }
     fn on_signal_update(&self, ctx: &ActorContext) -> Vec<OrderIntent>;
     fn on_signal_valid_update(&self, ctx: &ActorContext) -> Vec<OrderIntent>;
     fn on_end_of_packet_signal_changed(&self, _ctx: &ActorContext) -> Vec<OrderIntent> {
@@ -565,6 +595,81 @@ mod tests {
         context.book = Cow::Owned(crossed_book());
 
         assert!(quoter.on_signal_update(&context).is_empty());
+    }
+
+    #[test]
+    fn post_only_quoter_keeps_aggressive_exit_at_the_nearest_passive_tick() {
+        use monte_core::strategy_telemetry::{
+            QuoterNotionalSkew, QuoterNotionalTuning, QuoterSettings,
+        };
+
+        let mut quoter = Quoter::with_price_change_mode_and_post_only(
+            sample_actor_params("Quoter:q1"),
+            0.0,
+            QuoterPriceChangeMode::CancelAndSubmit,
+            true,
+        );
+        quoter
+            .set_quoter_settings(QuoterSettings {
+                half_spread_bps: 5.0,
+                fair_mid_offset_bps: 0.0,
+                order_notional_limit: 6.0,
+                max_position_notional: 1_000.0,
+                tuning: Some(QuoterNotionalTuning {
+                    reprice_outward_bps: 0.0,
+                    reprice_inward_bps: 0.0,
+                    local: QuoterNotionalSkew {
+                        full_skew_notional: 500.0,
+                        entry_skew_bps: 0.0,
+                        exit_skew_bps: 1_000.0,
+                        extra_entry_widen_bps: 0.0,
+                    },
+                    global: None,
+                }),
+            })
+            .unwrap();
+
+        for (position, side) in [(2.0, Side::Sell), (-2.0, Side::Buy)] {
+            let mut context = ctx(position, StrategyMode::ReducePosition, true, vec![]);
+            context.fair_value.value = SignalValue::Number(38.155);
+            context.book = Cow::Owned(BookEvent::new(
+                "KURU1.MONUSDC",
+                vec![BookLevel::new(38.14, 100.0)],
+                vec![BookLevel::new(38.16, 100.0)],
+            ));
+            let intents = quoter.on_signal_update(&context);
+            let [OrderIntent::SubmitLimit {
+                side: actual_side,
+                price,
+                quantity,
+                post_only: true,
+                ..
+            }] = intents.as_slice() else {
+                panic!("expected one post-only exit order, got {intents:?}");
+            };
+            assert_eq!(*actual_side, side);
+            assert_eq!(*price, 38.15);
+            assert!(*quantity * *price <= 6.0);
+
+            let quote = quoter.quote_breakdown(&context, side, *price).unwrap();
+            let total = quote.fair_value_bps
+                + quote.half_spread_bps
+                + quote.local_skew_bps
+                + quote.price_grid_bps
+                + quote.post_only_bps;
+            assert!((total - (*price - quote.midpoint) / quote.midpoint * 10_000.0).abs() < 1e-9);
+            assert_eq!(quote.post_only_bps.is_sign_positive(), side == Side::Sell);
+
+            context.resting_orders = Cow::Owned(vec![resting_order(side, *price, *quantity)]);
+            assert!(quoter.on_signal_update(&context).is_empty());
+
+            context.mode = StrategyMode::Normal;
+            context.resting_orders = Cow::Borrowed(&[]);
+            assert!(quoter.on_signal_update(&context).iter().any(|intent| {
+                matches!(intent, OrderIntent::SubmitLimit { side: actual_side, price, post_only: true, .. }
+                    if *actual_side == side && *price == 38.15)
+            }));
+        }
     }
 
     #[test]
@@ -1178,14 +1283,14 @@ mod tests {
 
     /// While the venue's submits are muted by a rate limit, an order the
     /// Quoter would reprice is cancelled in every price change mode, and no
-    /// new order or modify is sent.
+    /// new order or amend is sent.
     #[test]
     fn a_muted_quoter_cancels_what_it_would_reprice() {
         for mode in [
             QuoterPriceChangeMode::CancelThenSubmit,
             QuoterPriceChangeMode::CancelAndSubmit,
             QuoterPriceChangeMode::SubmitThenCancel,
-            QuoterPriceChangeMode::Modify,
+            QuoterPriceChangeMode::Amend,
         ] {
             let quoter =
                 Quoter::with_price_change_mode(sample_actor_params("Quoter:q1"), 0.5, mode);
@@ -1217,7 +1322,7 @@ mod tests {
             QuoterPriceChangeMode::CancelThenSubmit,
             QuoterPriceChangeMode::CancelAndSubmit,
             QuoterPriceChangeMode::SubmitThenCancel,
-            QuoterPriceChangeMode::Modify,
+            QuoterPriceChangeMode::Amend,
         ] {
             let quoter =
                 Quoter::with_price_change_mode(sample_actor_params("Quoter:q1"), 0.5, mode);
@@ -1355,11 +1460,11 @@ mod tests {
     }
 
     #[test]
-    fn quoter_can_modify_for_price_changes() {
+    fn quoter_can_amend_for_price_changes() {
         let quoter = Quoter::with_price_change_mode(
             sample_actor_params("Quoter:q1"),
             0.5,
-            QuoterPriceChangeMode::Modify,
+            QuoterPriceChangeMode::Amend,
         );
         let intents = quoter.on_signal_update(&ctx(
             0.0,
@@ -1373,7 +1478,7 @@ mod tests {
 
         assert_eq!(
             intents,
-            vec![OrderIntent::ModifyLimit {
+            vec![OrderIntent::AmendLimit {
                 actor_id: ActorId::from("Quoter:q1"),
                 instrument: InstrumentId::from("KURU1.MONUSDC"),
                 side: Side::Buy,
@@ -1389,7 +1494,7 @@ mod tests {
             sample_actor_params("Quoter:q1"),
             0.5,
             1.0,
-            QuoterPriceChangeMode::Modify,
+            QuoterPriceChangeMode::Amend,
             false,
         );
 
@@ -1415,7 +1520,7 @@ mod tests {
         ));
         assert_eq!(
             reprice_intents,
-            vec![OrderIntent::ModifyLimit {
+            vec![OrderIntent::AmendLimit {
                 actor_id: ActorId::from("Quoter:q1"),
                 instrument: InstrumentId::from("KURU1.MONUSDC"),
                 side: Side::Buy,
@@ -1484,6 +1589,48 @@ mod tests {
         );
     }
 
+    #[test]
+    fn aster_quoter_cancels_first_and_reserves_the_old_orders_exposure() {
+        let mut params = sample_actor_params("Quoter:q1");
+        params.instrument = InstrumentId::from("ASTER.TESTUSDTP");
+        let mut quoter = Quoter::with_price_change_mode_and_post_only(
+            params,
+            0.5,
+            QuoterPriceChangeMode::CancelThenSubmit,
+            true,
+        );
+        assert!(quoter.set_quoter_controls(12.0, 0.0, 500.0, 1500.0));
+        let mut bid = resting_order(Side::Buy, 99.99, 4.0);
+        let cancel = OrderIntent::CancelOrder {
+            actor_id: ActorId::from("Quoter:q1"),
+            instrument: InstrumentId::from("ASTER.TESTUSDTP"),
+            internal_order_id: bid.internal_order_id.clone(),
+        };
+        for status in [ActorOrderStatus::Resting, ActorOrderStatus::PendingCancel] {
+            bid.status = status;
+            let mut context = ctx(9.0, StrategyMode::Normal, true, vec![bid.clone()]);
+            context.order_rules.size_units = Some(1.0);
+            let intents = quoter.on_signal_update(&context);
+            assert_eq!(intents.first(), Some(&cancel));
+            assert!(
+                matches!(intents.get(1), Some(OrderIntent::SubmitLimit {
+                side: Side::Buy, quantity, ..
+            }) if *quantity == 2.0),
+                "{intents:?}"
+            );
+            context.instrument_position = 11.0;
+            let intents = quoter.on_signal_update(&context);
+            assert_eq!(intents.first(), Some(&cancel));
+            assert!(!intents.iter().any(|intent| matches!(
+                intent,
+                OrderIntent::SubmitLimit {
+                    side: Side::Buy,
+                    ..
+                }
+            )));
+        }
+    }
+
     /// Two bids acknowledged together under `SubmitThenCancel`: only the
     /// newer cancels the rest of its side. Each handled on its own would
     /// cancel the other, leaving no bid.
@@ -1535,6 +1682,290 @@ mod tests {
             quoter.on_order_events(&ctx, &[&first, &second]),
             vec![cancel("old-buy"), cancel("first-buy")]
         );
+    }
+
+    #[test]
+    fn aster_only_overlaps_two_outward_moves_and_cancels_a_dangerous_reversal() {
+        let mut params = sample_actor_params("Quoter:q1");
+        params.instrument = InstrumentId::from("ASTER.TESTUSDTP");
+        let quoter = Quoter::with_price_change_mode_and_post_only(
+            params, 0.1, QuoterPriceChangeMode::Amend, true,
+        );
+        for side in [Side::Buy, Side::Sell] {
+            let sign = if side == Side::Buy { -1.0 } else { 1.0 };
+            for (old, pending, amend, cancel) in [
+                (0., 0.01, true, false),
+                (0.06, 0.05, false, false),
+                (0.03, 0.04, false, false),
+                (0.01, -0.02, false, true),
+            ] {
+                let mut parent = resting_order(side,100. + sign * old,1000.);
+                parent.status = ActorOrderStatus::PendingCancel;
+                let mut child = resting_order(side,100. + sign * pending,1000.);
+                child.parent_internal_order_id = Some(parent.internal_order_id.clone());
+                child.status = ActorOrderStatus::PendingSubmit;
+                let context = ctx(0.,StrategyMode::Normal,true,vec![parent,child]);
+                let intents = quoter.on_signal_update(&context);
+                assert_eq!(intents.iter().any(|i| matches!(i,OrderIntent::AmendLimit {side:s,..} if *s==side)),amend,"{side:?} {old} {pending}: {intents:?}");
+                assert_eq!(intents.iter().any(|i| matches!(i,OrderIntent::CancelOrder {..})),cancel,"{side:?} {old} {pending}: {intents:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn aster_amend_with_live_controls_can_resize_a_resting_quote() {
+        let mut params = sample_actor_params("Quoter:q1");
+        params.instrument = InstrumentId::from("ASTER.TESTUSDTP");
+        let mut quoter = Quoter::with_price_change_mode_and_post_only(
+            params, 0.5, QuoterPriceChangeMode::Amend, true,
+        );
+        assert!(quoter.set_quoter_controls(12.0, 0.0, 500.0, 1500.0));
+        let mut bid = resting_order(Side::Buy, 99.99, 5.0);
+        let actions = |order| {
+            let mut context = ctx(0.0, StrategyMode::Normal, true, vec![order]);
+            context.order_rules.size_units = Some(1.0);
+            quoter.on_signal_update(&context)
+        };
+        assert!(matches!(actions(bid.clone()).first(), Some(OrderIntent::AmendLimit {
+            side: Side::Buy, quantity: 5.0, ..
+        })));
+        let mut parent = bid.clone();
+        parent.quantity = 4.0;
+        parent.status = ActorOrderStatus::PendingCancel;
+        let mut child = resting_order(Side::Buy, 99.88, 5.0);
+        child.internal_order_id = InternalOrderId::from("child");
+        child.parent_internal_order_id = Some(parent.internal_order_id.clone());
+        child.status = ActorOrderStatus::PendingSubmit;
+        // The venue still compares an incoming amend with the confirmed
+        // price. A reversal to that price waits for the child's confirmation.
+        let mut reversal = ctx(0.0, StrategyMode::Normal, true, vec![parent.clone(), child.clone()]);
+        reversal.order_rules.size_units = Some(1.0);
+        let Some(OrderIntent::AmendLimit { price, .. }) = actions(bid.clone()).into_iter().next()
+            else { panic!("expected a new target") };
+        reversal.resting_orders.to_mut()[0].price = price;
+        reversal.resting_orders.to_mut()[1].price = 99.99;
+        assert!(!quoter.on_signal_update(&reversal).iter().any(|intent| matches!(
+            intent, OrderIntent::AmendLimit {side:Side::Buy,..}
+        )));
+        let mut pending = ctx(0.0, StrategyMode::Normal, true, vec![parent, child]);
+        pending.order_rules.size_units = Some(1.0);
+        assert!(!quoter.on_signal_update(&pending).iter().any(|intent| matches!(
+            intent, OrderIntent::CancelOrder { .. } | OrderIntent::Cancel { .. }
+        )));
+        bid.quantity = 4.0;
+        assert!(matches!(actions(bid.clone()).first(), Some(OrderIntent::AmendLimit {
+            side: Side::Buy, quantity: 5.0, ..
+        })));
+        // A higher ask price can reduce the size under the USDT ceiling.
+        let ask = resting_order(Side::Sell, 100.0, 5.0);
+        assert!(actions(ask).iter().any(|i| matches!(i, OrderIntent::AmendLimit {
+            side: Side::Sell, quantity: 4.0, ..
+        })));
+        bid.status = ActorOrderStatus::PendingSubmit;
+        assert!(!actions(bid).iter().any(|i| matches!(i, OrderIntent::AmendLimit { .. })));
+    }
+
+    #[test]
+    fn live_quoter_controls_bound_passive_quotes_and_wait_for_old_orders() {
+        let mut quoter = Quoter::with_price_change_mode(
+            sample_actor_params("Quoter:q1"),
+            0.5,
+            QuoterPriceChangeMode::SubmitThenCancel,
+        );
+        assert!(quoter.set_quoter_controls(12.0, 0.0, 500.0, 1500.0));
+        let old_bid = resting_order(Side::Buy, 99.98, 6.0);
+        let mut context = ctx(12.0, StrategyMode::Normal, true, vec![old_bid.clone()]);
+        context.order_rules.size_units = Some(1.0);
+
+        let actions = quoter.on_signal_update(&context);
+        assert!(actions.contains(&cancel_order(&old_bid)));
+        assert_eq!(actions.len(), 2, "{actions:?}");
+        assert!(
+            actions.iter().any(|action| matches!(action,
+                OrderIntent::SubmitLimit { side: Side::Sell, price, quantity, .. }
+                    if *price > 100.0 && *quantity == 4.0 && price * quantity <= 500.0
+            )),
+            "{actions:?}"
+        );
+
+        context.fair_value.value = SignalValue::Number(150.0);
+        let above_cap = quoter.on_signal_update(&context);
+        assert!(above_cap.contains(&cancel_order(&old_bid)));
+        assert!(above_cap.iter().any(|intent| matches!(intent,
+            OrderIntent::SubmitLimit { side: Side::Sell, .. })));
+        assert!(!above_cap.iter().any(|intent| matches!(intent,
+            OrderIntent::SubmitLimit { side: Side::Buy, .. })));
+        context.instrument_position = -12.0;
+        context.resting_orders = Cow::Borrowed(&[]);
+        let short = quoter.on_signal_update(&context);
+        assert!(short.iter().any(|intent| matches!(intent,
+            OrderIntent::SubmitLimit { side: Side::Buy, .. })));
+        assert!(!short.iter().any(|intent| matches!(intent,
+            OrderIntent::SubmitLimit { side: Side::Sell, .. })));
+        context.instrument_position = 12.0;
+        context.fair_value.value = SignalValue::Number(100.0);
+
+        context.resting_orders = Cow::Owned(vec![RestingOrder {
+            status: ActorOrderStatus::PendingCancel,
+            ..old_bid
+        }]);
+        let actions = quoter.on_signal_update(&context);
+        assert_eq!(actions.len(), 1, "{actions:?}");
+        assert!(matches!(
+            actions[0],
+            OrderIntent::SubmitLimit {
+                side: Side::Sell,
+                ..
+            }
+        ));
+
+        context.resting_orders = Cow::Borrowed(&[]);
+        let actions = quoter.on_signal_update(&context);
+        assert!(
+            actions.iter().any(|action| matches!(action,
+                OrderIntent::SubmitLimit { side: Side::Buy, quantity, price, .. }
+                    if *quantity == 3.0 && *price <= 99.88
+            )),
+            "{actions:?}"
+        );
+    }
+
+    #[test]
+    fn fair_mid_offset_moves_both_sides_and_the_resting_order_band() {
+        let mut quoter = Quoter::new(sample_actor_params("Quoter:q1"), 0.5);
+        for (offset, bid, ask) in [(10.0, 99.99, 100.21), (-10.0, 99.80, 100.00), (0.0, 99.90, 100.10)] {
+            assert!(quoter.set_quoter_controls(10.0, offset, 200.0, 100.0));
+            let context = ctx(0.0, StrategyMode::Normal, true, vec![]);
+            let intents = quoter.on_signal_update(&context);
+            assert_eq!(intents.len(), 2);
+            let mut resting = Vec::new();
+            for intent in intents {
+                let OrderIntent::SubmitLimit { side, price, quantity, .. } = intent else { panic!("expected a limit order") };
+                assert!((price - if side == Side::Buy { bid } else { ask }).abs() < 1e-8);
+                resting.push(resting_order(side, price, quantity));
+            }
+            assert!(quoter.on_signal_update(&ctx(0.0, StrategyMode::Normal, true, resting)).is_empty());
+            assert_eq!(context.fair_value_number(), Some(100.0));
+        }
+    }
+
+    #[test]
+    fn applied_quote_controls_size_above_the_static_quantity() {
+        let mut params = sample_actor_params("Quoter:q1");
+        params.quantity = 1.0;
+        params.limits = IterationLimits::quoter(2.0, 5.0, 0.0);
+        let mut quoter = Quoter::new(params, 0.5);
+        assert!(quoter.set_quoter_controls(12.0, 0.0, 500.0, 1500.0));
+        let mut context = ctx(8.0, StrategyMode::Normal, true, vec![]);
+        context.order_rules.size_units = Some(1.0);
+        let actions = quoter.on_signal_update(&context);
+        assert!(actions.iter().any(|action| matches!(action,
+            OrderIntent::SubmitLimit { side: Side::Buy, price, quantity, .. }
+                if *quantity == 5.0 && price * quantity <= 500.0
+        )), "{actions:?}");
+    }
+
+    #[test]
+    fn live_position_skew_widens_entry_and_tightens_exit() {
+        let mut params = sample_actor_params("Quoter:q1");
+        params.baseline_edge_bps = 100.0;
+        params.prop_skew_entry = 0.0;
+        params.prop_skew_exit = 0.0;
+        params.limits = IterationLimits::quoter(2.0, 5.0, 0.0);
+        let mut quoter = Quoter::new(params, 0.5);
+        let long = ctx(2000.0, StrategyMode::Normal, true, vec![]);
+        let prices = |quoter: &Quoter, context: &ActorContext<'_>| {
+            quoter
+                .on_signal_update(context)
+                .into_iter()
+                .map(|intent| {
+                    let OrderIntent::SubmitLimit { price, .. } = intent else {
+                        panic!("expected a limit quote");
+                    };
+                    price
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(prices(&quoter, &long), vec![99.0, 101.0]);
+
+        let mut tuning = quoter.quoter_controls().unwrap().tuning.unwrap();
+        tuning.prop_skew_entry = 0.5;
+        tuning.prop_skew_exit = 0.5;
+        quoter.set_quoter_tuning(tuning).unwrap();
+        assert_eq!(prices(&quoter, &long), vec![98.5, 100.5]);
+        let short = ctx(-2000.0, StrategyMode::Normal, true, vec![]);
+        assert_eq!(prices(&quoter, &short), vec![99.5, 101.5]);
+    }
+
+    #[test]
+    fn live_quote_settings_value_position_at_fair_and_use_fixed_reprice_bps() {
+        use monte_core::strategy_telemetry::{
+            QuoterGlobalNotionalSkew, QuoterNotionalSkew, QuoterNotionalTuning, QuoterSettings,
+        };
+
+        let params = sample_actor_params("Quoter:q1").with_global_skew(
+            IterationLimits::quoter(1.0, 2.0, 0.0),
+            0.0,
+            0.0,
+        );
+        let mut quoter = Quoter::new(params, 0.5);
+        quoter
+            .set_quoter_settings(QuoterSettings {
+                half_spread_bps: 100.0,
+                fair_mid_offset_bps: 0.0,
+                order_notional_limit: 6.0,
+                max_position_notional: 300.0,
+                tuning: Some(QuoterNotionalTuning {
+                    reprice_outward_bps: 2.0,
+                    reprice_inward_bps: 3.0,
+                    local: QuoterNotionalSkew {
+                        full_skew_notional: 200.0,
+                        entry_skew_bps: 50.0,
+                        exit_skew_bps: 50.0,
+                        extra_entry_widen_bps: 10.0,
+                    },
+                    global: Some(QuoterGlobalNotionalSkew {
+                        max_position_notional: 200.0,
+                        skew: QuoterNotionalSkew {
+                            full_skew_notional: 150.0,
+                            entry_skew_bps: 0.0,
+                            exit_skew_bps: 0.0,
+                            extra_entry_widen_bps: 0.0,
+                        },
+                    }),
+                }),
+            })
+            .unwrap();
+        let mut context = ctx(1.0, StrategyMode::Normal, true, vec![]);
+        let prices = |context: &ActorContext<'_>| {
+            quoter
+                .on_signal_update(context)
+                .into_iter()
+                .map(|intent| {
+                    let OrderIntent::SubmitLimit {
+                        price, quantity, ..
+                    } = intent
+                    else {
+                        panic!("expected a limit quote");
+                    };
+                    assert!((price * quantity - 6.0).abs() < 1e-8);
+                    price
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(prices(&context), vec![98.75, 100.75]);
+        context.fair_value.value = SignalValue::Number(200.0);
+        assert_eq!(prices(&context), vec![196.8, 201.0]);
+        assert_eq!(quoter.maintain_band_bps(125.0), (123.0, 128.0));
+        assert_eq!(quoter.maintain_band_bps(75.0), (73.0, 78.0));
+        context.global_position = Some(0.99);
+        let intents = quoter.on_signal_update(&context);
+        assert!(intents.iter().any(|intent| matches!(intent,
+            OrderIntent::SubmitLimit { side: Side::Buy, quantity, .. }
+                if (*quantity - 0.01).abs() < 1e-8
+        )));
+        context.global_position = Some(1.0);
+        assert_eq!(prices(&context), vec![201.0]);
     }
 
     #[test]
@@ -2646,7 +3077,7 @@ mod tests {
             .collect()
     }
 
-    /// Every intent on `side`: submits, modifies, and cancels of that side,
+    /// Every intent on `side`: submits, amends, and cancels of that side,
     /// including cancels of `orders` resting on it.
     fn intents_on_side(
         intents: &[OrderIntent],
@@ -2657,7 +3088,7 @@ mod tests {
             .iter()
             .filter(|intent| match intent {
                 OrderIntent::SubmitLimit { side: s, .. }
-                | OrderIntent::ModifyLimit { side: s, .. }
+                | OrderIntent::AmendLimit { side: s, .. }
                 | OrderIntent::Cancel { side: s, .. } => *s == side,
                 OrderIntent::CancelOrder {
                     internal_order_id, ..

@@ -26,10 +26,10 @@ impl BinanceOrders {
             InflightRequest::Cancel { internal_order_id } => {
                 Ok(self.on_cancel_reply(&internal_order_id, status, msg, now_ns))
             }
-            InflightRequest::Modify {
+            InflightRequest::Amend {
                 parent_id,
                 child_id,
-            } => Ok(self.on_modify_reply(&parent_id, &child_id, status, msg, now_ns)),
+            } => Ok(self.on_amend_reply(&parent_id, &child_id, status, msg, now_ns)),
             InflightRequest::CancelAll { internal_order_ids } => {
                 Ok(self.on_cancel_all_reply(&internal_order_ids, status, msg, now_ns))
             }
@@ -166,7 +166,7 @@ impl BinanceOrders {
         })]
     }
 
-    fn on_modify_reply(
+    fn on_amend_reply(
         &mut self,
         parent_id: &InternalOrderId,
         child_id: &InternalOrderId,
@@ -179,7 +179,7 @@ impl BinanceOrders {
                 self.on_spot_cancel_replace_reply(parent_id, child_id, status, msg, now_ns)
             }
             crate::binance::Category::Perp => {
-                self.on_perp_modify_reply(parent_id, child_id, status, msg, now_ns)
+                self.on_perp_amend_reply(parent_id, child_id, status, msg, now_ns)
             }
         }
     }
@@ -254,7 +254,7 @@ impl BinanceOrders {
                 return events;
             }
             let reason = classify_reject(cancel_code, cancel_msg, true);
-            self.rollback_modify(parent_id, child_id, reason, now_ns, &mut events);
+            self.rollback_amend(parent_id, child_id, reason, now_ns, &mut events);
             return events;
         }
         if is_ambiguous_reply(status, code) {
@@ -265,11 +265,11 @@ impl BinanceOrders {
             return events;
         }
         let reason = classify_reject(code, &err_msg, false);
-        self.rollback_modify(parent_id, child_id, reason, now_ns, &mut events);
+        self.rollback_amend(parent_id, child_id, reason, now_ns, &mut events);
         events
     }
 
-    fn on_perp_modify_reply(
+    fn on_perp_amend_reply(
         &mut self,
         parent_id: &InternalOrderId,
         child_id: &InternalOrderId,
@@ -280,12 +280,12 @@ impl BinanceOrders {
         let mut events = Vec::new();
         if status == 200 {
             let result = &msg["result"];
-            // Binance answers a modify that ends the order with success and
-            // the order's final status: a `GTX` modify whose new price would
+            // Binance answers an amend that ends the order with success and
+            // the order's final status: a `GTX` amend whose new price would
             // cross, or a new quantity at or below what has filled, cancels
             // the order (measured on USD-M testnet; no `-5022` comes back).
             if matches!(result["status"].as_str(), Some("CANCELED" | "EXPIRED")) {
-                self.on_perp_modify_ended_order(parent_id, child_id, result, now_ns, &mut events);
+                self.on_perp_amend_ended_order(parent_id, child_id, result, now_ns, &mut events);
                 return events;
             }
             let oid = result["orderId"].as_u64();
@@ -294,8 +294,8 @@ impl BinanceOrders {
             let orig_qty = result["origQty"]
                 .as_str()
                 .and_then(|s| self.units.qty_from_str(s).ok());
-            events.extend(self.transfer_modified_order(parent_id, child_id, oid, orig_qty, stamp));
-            // If racing fills already reached the modified total quantity,
+            events.extend(self.transfer_amended_order(parent_id, child_id, oid, orig_qty, stamp));
+            // If racing fills already reached the amended total quantity,
             // Binance immediately marks the order FILLED.
             if result["status"].as_str() == Some("FILLED")
                 && let Some(cloid) = self.orders.get(child_id).map(|o| o.client_order_id.clone())
@@ -331,8 +331,8 @@ impl BinanceOrders {
         if code == -5027 {
             // "No need to modify the order": the requested price and total
             // quantity are what already rests, so the order is unchanged and
-            // the child takes it over as a successful modify would.
-            return self.on_perp_modify_reply(
+            // the child takes it over as a successful amend would.
+            return self.on_perp_amend_reply(
                 parent_id,
                 child_id,
                 200,
@@ -341,7 +341,7 @@ impl BinanceOrders {
             );
         }
         if code == -5022 {
-            // GTX post-only modify would cross: Binance cancels the order.
+            // GTX post-only amend would cross: Binance cancels the order.
             if let Some(parent) = self.orders.get_mut(parent_id) {
                 parent.pending_replace = None;
                 if !parent.terminal {
@@ -369,7 +369,7 @@ impl BinanceOrders {
             return events;
         }
         let reason = classify_reject(code, &err_msg, false);
-        self.rollback_modify(parent_id, child_id, reason, now_ns, &mut events);
+        self.rollback_amend(parent_id, child_id, reason, now_ns, &mut events);
         events
     }
 
@@ -464,9 +464,9 @@ impl BinanceOrders {
 
     /// USD-M: Binance applied an in-place `order.modify`, so the order its
     /// `clientOrderId` and `orderId` name is now the child's. Cancels the
-    /// parent and accepts the child, once: the modify's reply, its stream
+    /// parent and accepts the child, once: the amend's reply, its stream
     /// `AMENDMENT`, or recovery's order query may each show it first.
-    pub(crate) fn transfer_modified_order(
+    pub(crate) fn transfer_amended_order(
         &mut self,
         parent_id: &InternalOrderId,
         child_id: &InternalOrderId,
@@ -522,9 +522,9 @@ impl BinanceOrders {
         events
     }
 
-    /// The unaccepted in-place USD-M modify child of `parent_id`, if one is in
+    /// The unaccepted in-place USD-M amend child of `parent_id`, if one is in
     /// flight: it shares the parent's `clientOrderId` until Binance answers.
-    pub(crate) fn in_flight_modify_child(&self, parent_id: &InternalOrderId) -> Option<InternalOrderId> {
+    pub(crate) fn in_flight_amend_child(&self, parent_id: &InternalOrderId) -> Option<InternalOrderId> {
         let parent = self.orders.get(parent_id)?;
         let child_id = parent.pending_replace.as_ref()?;
         let child = self.orders.get(child_id)?;
@@ -535,7 +535,7 @@ impl BinanceOrders {
     /// A USD-M `order.modify` that Binance answered by ending the order: the
     /// parent is cancelled (once its fills are in) and the child never rests,
     /// as [`monte_execution::Replacement::canceled_without_child`] describes.
-    fn on_perp_modify_ended_order(
+    fn on_perp_amend_ended_order(
         &mut self,
         parent_id: &InternalOrderId,
         child_id: &InternalOrderId,
@@ -549,16 +549,16 @@ impl BinanceOrders {
         let reason = match self.orders.get(child_id) {
             Some(child) if executed.is_some_and(|filled| filled >= child.quantity_steps) => {
                 RejectReason::InvalidSize(
-                    "binance: modify quantity is not above the filled quantity; the order was \
+                    "binance: amend quantity is not above the filled quantity; the order was \
                      cancelled"
                         .to_owned(),
                 )
             }
             Some(child) if child.post_only => RejectReason::PostOnlyWouldCross(
-                "binance: post-only modify would cross; the order was cancelled".to_owned(),
+                "binance: post-only amend would cross; the order was cancelled".to_owned(),
             ),
             _ => RejectReason::VenueError(format!(
-                "binance: modify ended the order ({})",
+                "binance: amend ended the order ({})",
                 result["status"].as_str().unwrap_or("?")
             )),
         };
@@ -666,7 +666,7 @@ impl BinanceOrders {
         }
     }
 
-    fn rollback_modify(
+    fn rollback_amend(
         &mut self,
         parent_id: &InternalOrderId,
         child_id: &InternalOrderId,

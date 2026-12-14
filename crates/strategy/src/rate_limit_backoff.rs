@@ -8,7 +8,7 @@
 //!
 //! - **A refused submit** mutes the venue's submits for 1, 2, 4, 8, then 16 s.
 //!   While they are muted an Actor that would reprice an order cancels it
-//!   instead, and the engine turns a modify into a cancel, so no order rests
+//!   instead, and the engine turns an amend into a cancel, so no order rests
 //!   at a price the strategy has moved away from.
 //! - **A refused cancel** delays the venue's cancels for 250 ms, 500 ms, 1, 2,
 //!   then 4 s, and mutes its submits until every refused cancel's order has
@@ -262,7 +262,7 @@ impl RateLimitBackoff {
     }
 
     /// Hold back what the backoff mutes: a submit on a muted venue is dropped
-    /// and a modify becomes a cancel of its side; a cancel on a venue whose
+    /// and an amend becomes a cancel of its side; a cancel on a venue whose
     /// cancels are delayed is dropped and owed. Cancels owed on venues no
     /// longer delayed go first.
     pub fn filter_intents(
@@ -277,7 +277,7 @@ impl RateLimitBackoff {
         let mut result = self.owed_cancel_intents(now, manager);
         for intent in intents {
             let intent = match intent {
-                OrderIntent::ModifyLimit {
+                OrderIntent::AmendLimit {
                     actor_id,
                     instrument,
                     side,
@@ -292,7 +292,7 @@ impl RateLimitBackoff {
             match &intent {
                 OrderIntent::SubmitLimit { instrument, .. }
                 | OrderIntent::SubmitIoc { instrument, .. }
-                | OrderIntent::ModifyLimit { instrument, .. } => {
+                | OrderIntent::AmendLimit { instrument, .. } => {
                     if !self.submits_muted(instrument, now) {
                         result.push(intent);
                     }

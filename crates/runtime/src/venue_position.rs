@@ -31,6 +31,7 @@ pub fn venue_starting_positions(
         VenueConfig::Perpl(_)
         | VenueConfig::HelloTrade(_)
         | VenueConfig::Hyperliquid(_)
+        | VenueConfig::Aster(_)
         | VenueConfig::Lighter(_) => AccountRead::Position,
         VenueConfig::Okx(venue) if venue.is_perp() => AccountRead::Position,
         VenueConfig::Binance(venue) if venue.is_perp() => AccountRead::Position,
@@ -96,6 +97,9 @@ pub(crate) fn account_address(config: &VenueConfig) -> Result<String, String> {
     }
     if let VenueConfig::Binance(venue) = config {
         return crate::binance::binance_account_label(venue);
+    }
+    if let VenueConfig::Aster(venue) = config {
+        return crate::aster::user(venue);
     }
     if let VenueConfig::Bybit(venue) = config {
         let api_key = strategy_key::from_env_named(venue.api_key_env())?;

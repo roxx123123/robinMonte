@@ -74,6 +74,21 @@ pub(crate) enum StrategyControlCommand {
         drawdown_reduce: f64,
         drawdown_shutdown: f64,
     },
+    SetQuoterControls {
+        actor_id: monte_core::ActorId,
+        half_spread_bps: f64,
+        fair_mid_offset_bps: Option<f64>,
+        order_notional_limit: f64,
+        max_position_notional: f64,
+    },
+    SetQuoterTuning {
+        actor_id: monte_core::ActorId,
+        tuning: monte_core::strategy_telemetry::QuoterTuning,
+    },
+    SetQuoterSettings {
+        actor_id: monte_core::ActorId,
+        settings: monte_core::strategy_telemetry::QuoterSettings,
+    },
     ResetHighWaterMark,
 }
 
@@ -213,10 +228,19 @@ pub(crate) fn apply_control_command(
 ) -> Result<&'static str, String> {
     match command {
         StrategyControlCommand::SetMode { mode } => {
+            let mode = parse_settable_mode(mode)?;
+            if mode == StrategyMode::Normal && engine.strategy.actors().iter().any(|actor| {
+                actor.instrument.as_str().starts_with("ASTER.")
+                    && !engine.strategy.quoter_controls(actor).is_some_and(|controls| {
+                        controls.order_notional_limit.is_some() && controls.max_position_notional.is_some()
+                    })
+            }) {
+                return Err("set Aster quote controls before starting".into());
+            }
             engine
                 .strategy
                 .state
-                .set_mode(parse_settable_mode(mode)?, "set by control command");
+                .set_mode(mode, "set by control command");
             Ok("mode updated")
         }
         StrategyControlCommand::SetDrawdownParams {
@@ -227,6 +251,30 @@ pub(crate) fn apply_control_command(
             engine.strategy.state.drawdown_params.drawdown_reduce = *drawdown_reduce;
             engine.strategy.state.drawdown_params.drawdown_shutdown = *drawdown_shutdown;
             Ok("drawdown parameters updated")
+        }
+        StrategyControlCommand::SetQuoterControls {
+            actor_id,
+            half_spread_bps,
+            fair_mid_offset_bps,
+            order_notional_limit,
+            max_position_notional,
+        } => {
+            engine.strategy.set_quoter_controls(
+                actor_id,
+                *half_spread_bps,
+                *fair_mid_offset_bps,
+                *order_notional_limit,
+                *max_position_notional,
+            )?;
+            Ok("quote parameters updated")
+        }
+        StrategyControlCommand::SetQuoterTuning { actor_id, tuning } => {
+            engine.strategy.set_quoter_tuning(actor_id, *tuning)?;
+            Ok("quote tuning updated")
+        }
+        StrategyControlCommand::SetQuoterSettings { actor_id, settings } => {
+            engine.strategy.set_quoter_settings(actor_id, *settings)?;
+            Ok("quote settings updated")
         }
         StrategyControlCommand::ResetHighWaterMark => {
             let Some(metrics) = last_metrics else {
@@ -618,6 +666,7 @@ mod tests {
                 side: Some("buy"),
                 price: Some(0.0341),
                 quantity: Some(120.0),
+                left_book: false,
                 message: None,
                 transaction_hash: None,
                 reject_reason: None,

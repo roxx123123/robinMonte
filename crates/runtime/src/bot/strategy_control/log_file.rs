@@ -100,6 +100,7 @@ mod tests {
             side: Some("buy"),
             price: Some(price),
             quantity: Some(120.0),
+            left_book: false,
             message: None,
             transaction_hash: None,
             reject_reason: None,

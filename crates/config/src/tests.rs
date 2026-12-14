@@ -237,7 +237,7 @@ fn rejects_invalid_strategy_configs() {
             "rejects_invalid_quoter_price_change_mode",
             quoter_with("\"price_change_mode\": \"cancelish\""),
             Json(
-                "actors[0] (Quoter:q1): unknown variant `cancelish`, expected one of `cancel_then_submit`, `cancel_and_submit`, `submit-then-cancel`, `submit_then_cancel`, `modify`",
+                "actors[0] (Quoter:q1): unknown variant `cancelish`, expected one of `cancel_then_submit`, `cancel_and_submit`, `submit-then-cancel`, `submit_then_cancel`, `amend`",
             ),
         ),
         (
@@ -246,12 +246,12 @@ fn rejects_invalid_strategy_configs() {
             Validation("Quoter:q1.level_spacing: is required when num_levels is greater than 1"),
         ),
         (
-            "rejects_quoter_levels_with_modify",
+            "rejects_quoter_levels_with_amend",
             quoter_with(
-                "\"num_levels\": 3, \"level_spacing\": 0.02, \"price_change_mode\": \"modify\"",
+                "\"num_levels\": 3, \"level_spacing\": 0.02, \"price_change_mode\": \"amend\"",
             ),
             Validation(
-                "Quoter:q1.price_change_mode: modify is not supported when num_levels is greater than 1",
+                "Quoter:q1.price_change_mode: amend is not supported when num_levels is greater than 1",
             ),
         ),
         (
@@ -2007,16 +2007,16 @@ fn spot_venues_take_a_non_negative_target_base_quantity() {
     );
 }
 
-/// Only a venue with a native modify takes a Quoter in `modify` mode; on the
-/// others a modify of an order that just filled stacks a new order. KURU2
+/// Only a venue with a native amend takes a Quoter in `amend` mode; on the
+/// others an amend of an order that just filled stacks a new order. KURU2
 /// takes one when the Quoter is post-only.
 #[test]
-fn modify_quoters_need_a_venue_with_a_native_modify() {
-    let with_modify = |json: String| {
+fn amend_quoters_need_a_venue_with_a_native_amend() {
+    let with_amend = |json: String| {
         assert_eq!(json.matches("\"prop_maintain\": 0.3").count(), 1);
         json.replace(
             "\"prop_maintain\": 0.3",
-            "\"prop_maintain\": 0.3, \"price_change_mode\": \"modify\"",
+            "\"prop_maintain\": 0.3, \"price_change_mode\": \"amend\"",
         )
     };
     for json in [
@@ -2024,23 +2024,23 @@ fn modify_quoters_need_a_venue_with_a_native_modify() {
         perpl_runtime_json(PERPL_VENUE),
         hyperliquid_runtime_json(HYPERLIQUID_VENUE),
     ] {
-        RuntimeConfig::from_json(&with_modify(json)).unwrap();
+        RuntimeConfig::from_json(&with_amend(json)).unwrap();
     }
     assert_validation_message_contains(
-        RuntimeConfig::from_json(&with_modify(hellotrade_runtime_json(HELLOTRADE_VENUE))),
-        "actors[0].price_change_mode: HELLOTRADE has no native modify",
+        RuntimeConfig::from_json(&with_amend(hellotrade_runtime_json(HELLOTRADE_VENUE))),
+        "actors[0].price_change_mode: HELLOTRADE has no native amend",
     );
 
     // KURU2 replaces a post-only order in place, in one transaction, so it
-    // takes a post-only modify Quoter and refuses any other.
+    // takes a post-only amend Quoter and refuses any other.
     let kuru2 = kuru2_runtime_json(KURU2_VENUE);
     assert_validation_message_contains(
-        RuntimeConfig::from_json(&with_modify(kuru2.clone())),
-        "actors[0].price_change_mode: KURU2 sends a modify as one in-place replace only for a post-only Quoter",
+        RuntimeConfig::from_json(&with_amend(kuru2.clone())),
+        "actors[0].price_change_mode: KURU2 sends an amend as one in-place replace only for a post-only Quoter",
     );
-    let post_only = with_modify(kuru2).replace(
-        "\"price_change_mode\": \"modify\"",
-        "\"price_change_mode\": \"modify\", \"post_only\": true",
+    let post_only = with_amend(kuru2).replace(
+        "\"price_change_mode\": \"amend\"",
+        "\"price_change_mode\": \"amend\", \"post_only\": true",
     );
     RuntimeConfig::from_json(&post_only).unwrap();
 }
@@ -2062,16 +2062,16 @@ fn strategy_validation_applies_each_actors_venue_rules() {
                 &format!("\"prop_maintain\": 0.3{extra}"),
             )
     };
-    let modify = ", \"price_change_mode\": \"modify\"";
-    StrategyConfig::from_json(&on("HYPERLIQUID.MONUSDCP", modify)).unwrap();
-    StrategyConfig::from_json(&on("BINANCE.MONUSDTP", modify)).unwrap();
+    let amend = ", \"price_change_mode\": \"amend\"";
+    StrategyConfig::from_json(&on("HYPERLIQUID.MONUSDCP", amend)).unwrap();
+    StrategyConfig::from_json(&on("BINANCE.MONUSDTP", amend)).unwrap();
     assert_validation_message_contains(
-        StrategyConfig::from_json(&on("HELLOTRADE.BTCUSDCP", modify)),
-        "actors[0].price_change_mode: HELLOTRADE has no native modify",
+        StrategyConfig::from_json(&on("HELLOTRADE.BTCUSDCP", amend)),
+        "actors[0].price_change_mode: HELLOTRADE has no native amend",
     );
     assert_validation_message_contains(
-        StrategyConfig::from_json(&on("KURU1.MONUSDC", modify)),
-        "actors[0].price_change_mode: KURU1 has no native modify",
+        StrategyConfig::from_json(&on("KURU1.MONUSDC", amend)),
+        "actors[0].price_change_mode: KURU1 has no native amend",
     );
     assert_validation_message_contains(
         StrategyConfig::from_json(&on("PERPL.MONAUSDP", "")),
@@ -2281,7 +2281,7 @@ fn kuru2_order_entry_is_relay_or_direct_and_relay_needs_an_account() {
 }
 
 /// A strategy quoting KURU2 cbBTC and the Perpl BTC perpetual: a KURU2
-/// Quoter replacing by cancel-and-submit, a Perpl Quoter modifying in place.
+/// Quoter replacing by cancel-and-submit, a Perpl Quoter amending in place.
 fn two_venue_runtime() -> Value {
     serde_json::json!({
         "strategy_id": "Strategy:test",
@@ -2316,7 +2316,7 @@ fn two_venue_runtime() -> Value {
                     "instrument": "PERPL.BTCAUSDP", "quantity": 0.0002,
                     "iterations_widen": 4, "iterations_max": 6, "baseline_edge_bps": 5,
                     "prop_skew_entry": 0.15, "prop_skew_exit": 0.075, "prop_maintain": 0.2,
-                    "post_only": true, "price_change_mode": "modify"
+                    "post_only": true, "price_change_mode": "amend"
                 }
             ],
             "signals": [
@@ -2343,7 +2343,7 @@ fn runtime_error_paths(json: &Value) -> Vec<(String, String)> {
 }
 
 /// Each actor is checked against its own venue's rules: a cancel-and-submit
-/// Quoter on KURU2 and a modify Quoter on Perpl both pass.
+/// Quoter on KURU2 and an amend Quoter on Perpl both pass.
 #[test]
 fn parses_a_strategy_trading_two_venues() {
     let config = RuntimeConfig::from_json(&two_venue_runtime().to_string()).unwrap();
@@ -2510,14 +2510,14 @@ fn actors_and_venues_match_one_to_one_by_instrument() {
     );
 }
 
-/// The post-only and modify rules follow each actor's own venue, which the
+/// The post-only and amend rules follow each actor's own venue, which the
 /// strategy's own checks read from the actor's instrument.
 #[test]
 fn venue_rules_apply_to_the_actors_on_that_venue() {
     let mut json = two_venue_runtime();
-    // A modify Quoter that is not post-only: KURU2 refuses it, while the
+    // An amend Quoter that is not post-only: KURU2 refuses it, while the
     // same on Perpl is refused only for not being post-only.
-    json["strategy"]["actors"][0]["price_change_mode"] = Value::from("modify");
+    json["strategy"]["actors"][0]["price_change_mode"] = Value::from("amend");
     json["strategy"]["actors"][0]["post_only"] = Value::from(false);
     json["strategy"]["actors"][1]["post_only"] = Value::from(false);
 
@@ -2545,7 +2545,7 @@ fn venue_rules_apply_to_the_actors_on_that_venue() {
 }
 
 #[test]
-fn kraken_venue_config_validates_fields_and_rejects_fees_and_modify() {
+fn kraken_venue_config_validates_fields_and_rejects_fees_and_amend() {
     let valid = serde_json::json!({
         "strategy_id": "Strategy:kraken_btc",
         "venue": {
@@ -2588,11 +2588,11 @@ fn kraken_venue_config_validates_fields_and_rejects_fees_and_modify() {
     assert_eq!(parsed.venues[0].key_use(), KeyUse::Unshared);
     assert_eq!(parsed.venues[0].target_base_quantity(), Some(0.05));
 
-    // Rejects modify mode on Kraken.
-    let mut with_modify = valid.clone();
-    with_modify["strategy"]["actors"][0]["price_change_mode"] = Value::from("modify");
+    // Rejects amend mode on Kraken.
+    let mut with_amend = valid.clone();
+    with_amend["strategy"]["actors"][0]["price_change_mode"] = Value::from("amend");
     assert!(
-        runtime_error_paths(&with_modify)
+        runtime_error_paths(&with_amend)
             .iter()
             .any(|(path, _)| path == "actors[0].price_change_mode")
     );
@@ -2631,7 +2631,7 @@ fn okx_spot_and_perp_venue_validation() {
                     "prop_skew_entry": 0.3,
                     "prop_skew_exit": 0.15,
                     "prop_maintain": 0.4,
-                    "price_change_mode": "modify"
+                    "price_change_mode": "amend"
                 }],
                 "signals": [{"id": "Midpoint:fair", "type": "Midpoint", "instrument": instrument}],
                 "feeds": [{"instrument": instrument}],
@@ -2753,7 +2753,7 @@ fn okx_spot_and_perp_venue_validation() {
                     "prop_skew_entry": 0.3,
                     "prop_skew_exit": 0.15,
                     "prop_maintain": 0.4,
-                    "price_change_mode": "modify"
+                    "price_change_mode": "amend"
                 },
                 {
                     "id": "Quoter:eth",
@@ -2767,7 +2767,7 @@ fn okx_spot_and_perp_venue_validation() {
                     "prop_skew_entry": 0.3,
                     "prop_skew_exit": 0.15,
                     "prop_maintain": 0.4,
-                    "price_change_mode": "modify"
+                    "price_change_mode": "amend"
                 }
             ],
             "signals": [
@@ -2873,11 +2873,11 @@ fn bybit_spot_and_linear_configs_validate_category_specific_fields() {
             .any(|(path, _)| path == "venue.instrument")
     );
 
-    // Native modify mode is rejected on Bybit.
-    let mut modify = linear.clone();
-    modify["strategy"]["actors"][0]["price_change_mode"] = Value::from("modify");
+    // Native amend mode is rejected on Bybit.
+    let mut amend = linear.clone();
+    amend["strategy"]["actors"][0]["price_change_mode"] = Value::from("amend");
     assert!(
-        runtime_error_paths(&modify)
+        runtime_error_paths(&amend)
             .iter()
             .any(|(path, _)| path == "actors[0].price_change_mode")
     );
@@ -3025,11 +3025,11 @@ fn validates_coinbase_spot_venue_config() {
         "COINBASE_API_KEY_NAME"
     );
 
-    // Modify mode is refused on Coinbase.
-    let mut with_modify = valid.clone();
-    with_modify["strategy"]["actors"][0]["price_change_mode"] = Value::from("modify");
+    // Amend mode is refused on Coinbase.
+    let mut with_amend = valid.clone();
+    with_amend["strategy"]["actors"][0]["price_change_mode"] = Value::from("amend");
     assert!(
-        runtime_error_paths(&with_modify)
+        runtime_error_paths(&with_amend)
             .iter()
             .any(|(path, _)| path.contains("price_change_mode"))
     );

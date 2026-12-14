@@ -386,7 +386,7 @@ fn two_venue_config_json() -> &'static str {
             "prop_skew_exit": 0.075,
             "prop_maintain": 0.2,
             "post_only": true,
-            "price_change_mode": "modify"
+            "price_change_mode": "amend"
           }
         ],
         "signals": [

@@ -15,7 +15,7 @@ if TYPE_CHECKING:
     from .services import DeploymentConfig
 
 DEFAULT_MARKET_STATS_OUTPUT_ROOT = "/data/hourly-market-stats"
-DEFAULT_MARKET_STATS_ON_CALENDAR = "*-*-* 01:15:00 UTC"
+DEFAULT_MARKET_STATS_ON_CALENDAR = "*-*-* 01:15:00 Asia/Singapore"
 DEFAULT_MARKET_STATS_DATABASE_URL_ENV = "MARKET_STATS_DATABASE_URL"
 DEFAULT_MARKET_STATS_TABLE = "hourly_market_stats"
 DEFAULT_MARKET_STATS_CATALOG_ROOT = "/data/monte-stats-catalog"
@@ -236,7 +236,7 @@ def hourly_market_stats_script(config: DeploymentConfig) -> str:
             f"export PYTHONPATH={shlex.quote(config.repo_path + '/src')}",
             f"OUTPUT_ROOT={shlex.quote(job.output_root)}",
             *remote_setup,
-            'DATE="${MONTE_STATS_DATE:-$(date -u -d yesterday +%F)}"',
+            'DATE="${MONTE_STATS_DATE:-$(TZ=Asia/Singapore date -d yesterday +%F)}"',
             'mkdir -p "$OUTPUT_ROOT"',
             *roots,
             'OUTPUT_PATH="$OUTPUT_ROOT/hourly-market-stats-$DATE.'

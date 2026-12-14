@@ -1013,7 +1013,7 @@ fn cancel_all_cancels_every_open_order_and_every_request_is_timed_sent_or_not() 
             true,
         ))
         .unwrap();
-    // 2. Native modify -> rejected locally and timed.
+    // 2. Native amend -> rejected locally and timed.
     let replace = ReplaceOrderRequest {
         cancel: cancel_req("BYBIT.BTCUSDTP", "missing", Side::Buy),
         submit: submit_req(

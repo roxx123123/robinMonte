@@ -4,6 +4,7 @@ import argparse
 import csv
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from monte.project_time import PROJECT_TIMEZONE
 from decimal import Decimal
 import os
 import json
@@ -966,7 +967,7 @@ def _timestamp_to_ns(value: int | str) -> int:
     base = f"{head}{offset or ''}"
     parsed = datetime.fromisoformat(base)
     if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
+        parsed = parsed.replace(tzinfo=PROJECT_TIMEZONE)
     utc = parsed.astimezone(timezone.utc)
     epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
     delta = utc - epoch

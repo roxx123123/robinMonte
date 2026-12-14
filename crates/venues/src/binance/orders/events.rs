@@ -145,16 +145,16 @@ impl BinanceOrders {
         let stamp = Stamp::from_ms(update.venue_ms, now_ns);
         let mut events = Vec::new();
 
-        // USD-M: the stream can show an in-place modify before its reply
+        // USD-M: the stream can show an in-place amend before its reply
         // does, and the two sockets are not ordered. An `AMENDMENT` says
         // Binance applied it, as does a fill the parent could not hold (past
         // its total, or completing the order short of it). Hand the order to
         // the child first, so that event and every later one land on it.
-        let internal_order_id = match self.in_flight_modify_child(&internal_order_id) {
-            Some(child_id) if self.shows_modify_applied(&internal_order_id, &update) => {
+        let internal_order_id = match self.in_flight_amend_child(&internal_order_id) {
+            Some(child_id) if self.shows_amend_applied(&internal_order_id, &update) => {
                 let oid = (update.order_id > 0).then_some(update.order_id);
                 let orig_qty = update.orig_qty.and_then(|q| self.units.qty_from_str(q).ok());
-                events.extend(self.transfer_modified_order(
+                events.extend(self.transfer_amended_order(
                     &internal_order_id,
                     &child_id,
                     oid,
@@ -318,9 +318,9 @@ impl BinanceOrders {
         Ok(events)
     }
 
-    /// Whether `update`, for a parent with a modify in flight, shows Binance
-    /// already applied the modify.
-    fn shows_modify_applied(
+    /// Whether `update`, for a parent with an amend in flight, shows Binance
+    /// already applied the amend.
+    fn shows_amend_applied(
         &self,
         parent_id: &monte_core::InternalOrderId,
         update: &StreamOrderUpdate<'_>,

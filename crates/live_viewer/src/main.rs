@@ -1,11 +1,14 @@
+mod archive;
 mod apply;
 mod config;
 mod control;
 mod http;
+mod layout;
 mod nats;
 mod state;
 mod strategy_history;
 mod strategy_log;
+mod trade_access;
 mod trades;
 mod ui;
 
@@ -35,6 +38,11 @@ fn main() -> Result<()> {
     let discovery_config = config.clone();
     thread::spawn(move || discovery_nats_worker(discovery_config, discovery_state));
 
+    let log_state = shared.clone();
+    thread::spawn(move || loop {
+        thread::sleep(std::time::Duration::from_secs(1));
+        log_state.expire_pending_cancels();
+    });
     serve_http(config, shared)
 }
 

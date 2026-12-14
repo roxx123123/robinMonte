@@ -285,7 +285,7 @@ fn runtime_allows_only_cancels_when_stopped_or_paused() {
 }
 
 #[test]
-fn runtime_price_collar_blocks_out_of_band_orders_and_cancels_modifies() {
+fn runtime_price_collar_blocks_out_of_band_orders_and_cancels_amends() {
     let instrument = InstrumentId::from("KURU2.MONUSDC");
     let state = flat_state(DrawdownParams::new(500.0, 1500.0));
     let runtime = StrategyRuntime::new(state)
@@ -312,7 +312,7 @@ fn runtime_price_collar_blocks_out_of_band_orders_and_cancels_modifies() {
         limit_price,
         quantity: 10.0,
     };
-    let modify_limit = |side, price| OrderIntent::ModifyLimit {
+    let amend_limit = |side, price| OrderIntent::AmendLimit {
         actor_id: ActorId::from("Quoter:q1"),
         instrument: instrument.clone(),
         side,
@@ -320,7 +320,7 @@ fn runtime_price_collar_blocks_out_of_band_orders_and_cancels_modifies() {
         quantity: 10.0,
     };
 
-    // Within 500 bps passes for limit, IOC, and modify.
+    // Within 500 bps passes for limit, IOC, and amend.
     assert_eq!(
         runtime.gate_intent(submit_limit(Side::Buy, 105.0), Some(&book)),
         Some(submit_limit(Side::Buy, 105.0))
@@ -330,8 +330,8 @@ fn runtime_price_collar_blocks_out_of_band_orders_and_cancels_modifies() {
         Some(submit_ioc_at(Side::Sell, 95.0))
     );
     assert_eq!(
-        runtime.gate_intent(modify_limit(Side::Sell, 96.0), Some(&book)),
-        Some(modify_limit(Side::Sell, 96.0))
+        runtime.gate_intent(amend_limit(Side::Sell, 96.0), Some(&book)),
+        Some(amend_limit(Side::Sell, 96.0))
     );
 
     // Inflated buy and low-priced sell are blocked for SubmitLimit and SubmitIoc.
@@ -352,9 +352,9 @@ fn runtime_price_collar_blocks_out_of_band_orders_and_cancels_modifies() {
         None
     );
 
-    // Out-of-band ModifyLimit converts to Cancel so the stale resting order is pulled.
+    // Out-of-band AmendLimit converts to Cancel so the stale resting order is pulled.
     assert_eq!(
-        runtime.gate_intent(modify_limit(Side::Sell, 50.0), Some(&book)),
+        runtime.gate_intent(amend_limit(Side::Sell, 50.0), Some(&book)),
         Some(OrderIntent::Cancel {
             actor_id: ActorId::from("Quoter:q1"),
             instrument: instrument.clone(),
@@ -423,7 +423,7 @@ fn runtime_price_collar_blocks_out_of_band_orders_and_cancels_modifies() {
         None
     );
     assert_eq!(
-        reduce_runtime.gate_intent(modify_limit(Side::Sell, 50.0), Some(&book)),
+        reduce_runtime.gate_intent(amend_limit(Side::Sell, 50.0), Some(&book)),
         Some(OrderIntent::Cancel {
             actor_id: ActorId::from("Quoter:q1"),
             instrument: instrument.clone(),
@@ -585,7 +585,7 @@ fn runtime_price_collar_excludes_own_resting_orders_from_book_reference() {
 }
 
 #[test]
-fn strategy_engine_annotates_submit_and_replace_and_cancels_out_of_collar_modify() {
+fn strategy_engine_annotates_submit_and_replace_and_cancels_out_of_collar_amend() {
     let config = StrategyConfig::from_json(
         r#"{
             "actors": [
@@ -601,7 +601,7 @@ fn strategy_engine_annotates_submit_and_replace_and_cancels_out_of_collar_modify
                     "iterations_widen": 1,
                     "iterations_max": 2,
                     "prop_maintain": 0.5,
-                    "price_change_mode": "modify",
+                    "price_change_mode": "amend",
                     "post_only": true
                 }
             ],
@@ -714,7 +714,7 @@ fn strategy_engine_annotates_submit_and_replace_and_cancels_out_of_collar_modify
     }
     engine.on_order_events(replace_acks).unwrap();
 
-    // Spike reference feed to 200.0 (far outside 500 bps collar) -> ModifyLimit converts to Cancel.
+    // Spike reference feed to 200.0 (far outside 500 bps collar) -> AmendLimit converts to Cancel.
     let collar_cycle = engine
         .on_market_data_packet(MarketDataPacket::book_snapshot(BookSnapshot::new(
             120,
@@ -729,7 +729,7 @@ fn strategy_engine_annotates_submit_and_replace_and_cancels_out_of_collar_modify
             .order_requests
             .iter()
             .all(|req| matches!(req, OrderRequest::Cancel(_))),
-        "out-of-collar modify must emit only Cancel requests, got {:?}",
+        "out-of-collar amend must emit only Cancel requests, got {:?}",
         collar_cycle.order_requests
     );
 }
@@ -896,6 +896,92 @@ fn reduce_position_counts_an_untradable_leftover_as_flat() {
             StrategyMode::Stopped,
             "position {position} at {mark}"
         );
+    }
+}
+
+#[test]
+fn aster_safe_stop_quotes_a_full_lot_below_minimum_notional() {
+    let instrument = "ASTER.TESTUSDTP";
+    let config = StrategyConfig::from_json(
+        r#"{
+            "actors": [{
+                "id": "Quoter:test", "type": "Quoter", "valuation": "Midpoint:fair",
+                "instrument": "ASTER.TESTUSDTP", "quantity": 0.001, "post_only": true,
+                "iterations_widen": 20, "iterations_max": 40, "baseline_edge_bps": 5,
+                "prop_skew_entry": 0, "prop_skew_exit": 0, "prop_maintain": 0
+            }],
+            "signals": [{"id": "Midpoint:fair", "type": "Midpoint", "instrument": "ASTER.TESTUSDTP"}],
+            "feeds": [{"instrument": "ASTER.TESTUSDTP"}],
+            "pnl_monitor_params": {
+                "drawdown_reduce": 500, "drawdown_shutdown": 1500, "pnl_mark_resume_delay_seconds": 0
+            }
+        }"#,
+    )
+    .unwrap();
+    let rules = OrderSizeRules {
+        size_units: Some(1_000.0),
+        min_notional: 5.0,
+        min_quantity: 0.001,
+    };
+    for (position, expected_side) in [
+        (-0.0010000000000000009, Side::Buy),
+        (0.0009999999999999998, Side::Sell),
+    ] {
+        let mut engine = StrategyEngine::from_config(
+            &config,
+            &RuntimeBuildOptions::new(0.01)
+                .with_starting_position(instrument, position)
+                .with_order_rules(instrument, rules),
+            &SignalRegistry::with_builtins(),
+        )
+        .unwrap();
+        engine.market_data.on_book_snapshot(BookSnapshot::new(
+            0,
+            instrument,
+            vec![FeedBookLevel::aggregate(742.9, 1.0)],
+            vec![FeedBookLevel::aggregate(743.1, 1.0)],
+        ));
+        assert!(
+            engine.on_manual_control(1).unwrap().order_requests.is_empty()
+        );
+        assert_eq!(engine.strategy.state.mode, StrategyMode::Normal);
+        engine
+            .strategy
+            .set_quoter_controls(&"Quoter:test".into(), 5.0, None, 6.0, 500.0)
+            .unwrap();
+        engine
+            .strategy
+            .state
+            .set_mode(StrategyMode::ReducePosition, "test");
+        let cycle = engine.on_manual_control(2).unwrap();
+        assert_eq!(engine.strategy.state.mode, StrategyMode::ReducePosition);
+        let [OrderRequest::Submit(order)] = cycle.order_requests.as_slice() else {
+            panic!("expected one reducing order, got {:?}", cycle.order_requests);
+        };
+        assert_eq!(order.side, expected_side);
+        assert_eq!(order.quantity, 0.001);
+        assert!(order.post_only && order.price * order.quantity < rules.min_notional);
+        engine
+            .on_order_event(OrderEvent::Filled {
+                timestamp: 3,
+                internal_order_id: order.internal_order_id.clone(),
+                fill_id: "fill".into(),
+                liquidity: FillLiquidity::Passive,
+                side: order.side,
+                price: order.price,
+                quantity: order.quantity,
+                fee_quote: 0.0,
+                transaction_hash: None,
+                left_book: true,
+            })
+            .unwrap();
+        assert!(
+            engine.on_manual_control(4).unwrap().order_requests.is_empty()
+        );
+        assert!(
+            engine.strategy.position_for_instrument(&instrument.into()).abs() < 1e-12
+        );
+        assert_eq!(engine.strategy.state.mode, StrategyMode::Stopped);
     }
 }
 
@@ -1283,10 +1369,10 @@ fn runtime_short_limit_counts_unanswered_ioc_sells() {
     );
 }
 
-/// A modify in flight lists the old and the new sell, but only one can end
+/// An amend in flight lists the old and the new sell, but only one can end
 /// up resting, so short capacity counts the larger, not both.
 #[test]
-fn runtime_short_limit_counts_a_modify_in_flight_once() {
+fn runtime_short_limit_counts_an_amend_in_flight_once() {
     let state = flat_state(DrawdownParams::new(500.0, 1500.0)).with_max_short_position(1000.0);
     let submit = OrderIntent::SubmitLimit {
         actor_id: ActorId::from("Actor:test"),
@@ -1335,7 +1421,7 @@ fn runtime_short_limit_counts_a_modify_in_flight_once() {
 }
 
 #[test]
-fn runtime_short_limit_for_modify_counts_only_added_sell_quantity() {
+fn runtime_short_limit_for_amend_counts_only_added_sell_quantity() {
     let state = flat_state(DrawdownParams::new(500.0, 1500.0)).with_max_short_position(1000.0);
 
     let mut runtime = StrategyRuntime::new(state);
@@ -1344,7 +1430,7 @@ fn runtime_short_limit_for_modify_counts_only_added_sell_quantity() {
         ActorSlot::new(
             Box::new(StaticIntentActor::new(
                 "Actor:test",
-                vec![OrderIntent::ModifyLimit {
+                vec![OrderIntent::AmendLimit {
                     actor_id: ActorId::from("Actor:test"),
                     instrument: InstrumentId::from("KURU1.MONUSDC"),
                     side: Side::Sell,
@@ -1368,7 +1454,7 @@ fn runtime_short_limit_for_modify_counts_only_added_sell_quantity() {
 
     assert_eq!(
         runtime.collect_actor_intents(fair_value(100.0, true), &books()),
-        vec![OrderIntent::ModifyLimit {
+        vec![OrderIntent::AmendLimit {
             actor_id: ActorId::from("Actor:test"),
             instrument: InstrumentId::from("KURU1.MONUSDC"),
             side: Side::Sell,
@@ -1379,18 +1465,18 @@ fn runtime_short_limit_for_modify_counts_only_added_sell_quantity() {
 }
 
 #[test]
-fn runtime_short_limit_converts_blocked_modify_to_cancel() {
+fn runtime_short_limit_converts_blocked_amend_to_cancel() {
     let state = flat_state(DrawdownParams::new(500.0, 1500.0)).with_max_short_position(1000.0);
 
     let mut runtime = StrategyRuntime::new(state);
     // Position -950 plus resting sell 100 already exceeds max_short_position 1000:
-    // a ModifyLimit trying to reprice the resting sell is blocked and must cancel it.
+    // a AmendLimit trying to reprice the resting sell is blocked and must cancel it.
     runtime.set_position_for_instrument("KURU1.MONUSDC", -950.0);
     runtime.add_actor(
         ActorSlot::new(
             Box::new(StaticIntentActor::new(
                 "Actor:test",
-                vec![OrderIntent::ModifyLimit {
+                vec![OrderIntent::AmendLimit {
                     actor_id: ActorId::from("Actor:test"),
                     instrument: InstrumentId::from("KURU1.MONUSDC"),
                     side: Side::Sell,
@@ -3781,10 +3867,10 @@ fn engine_submit_reject_policy_suppresses_immediate_matching_resubmit() {
     )));
 }
 
-/// A modify whose parent had already left the book rejects the new order, but
+/// An amend whose parent had already left the book rejects the new order, but
 /// nothing was wrong with it, so the same quote may go straight back out.
 #[test]
-fn engine_submit_reject_policy_ignores_a_modify_of_an_order_already_gone() {
+fn engine_submit_reject_policy_ignores_an_amend_of_an_order_already_gone() {
     let (_, same_price_cycle, buy_price) =
         requote_after_buy_reject(RejectReason::ReplacedOrderGone);
 
@@ -4051,7 +4137,7 @@ fn submit_reject_policy_stop_cancels_the_other_side_at_once() {
 }
 
 #[test]
-fn submit_reject_policy_rewrites_blocked_modify_to_cancel() {
+fn submit_reject_policy_rewrites_blocked_amend_to_cancel() {
     let config = StrategyConfig::from_json(
         r#"
         {
@@ -4068,7 +4154,7 @@ fn submit_reject_policy_rewrites_blocked_modify_to_cancel() {
               "prop_skew_entry": 0.5,
               "prop_skew_exit": 0.25,
               "prop_maintain": 0.3,
-              "price_change_mode": "modify",
+              "price_change_mode": "amend",
               "post_only": true
             }
           ],
@@ -4093,7 +4179,7 @@ fn submit_reject_policy_rewrites_blocked_modify_to_cancel() {
     )
     .unwrap();
     // Single reject triggers the 5 s identical-order hold without blocking the
-    // whole side (threshold 3), exercising the filter's ModifyLimit -> Cancel
+    // whole side (threshold 3), exercising the filter's AmendLimit -> Cancel
     // backstop through the real OrderEvent::Rejected path.
     let options = RuntimeBuildOptions::new(0.01)
         .with_strategy_id("Strategy:engine")
@@ -4147,7 +4233,7 @@ fn submit_reject_policy_rewrites_blocked_modify_to_cancel() {
         })
         .unwrap();
 
-    // Fair value drops cleanly to 99.51: Quoter issues a ModifyLimit for the
+    // Fair value drops cleanly to 99.51: Quoter issues a AmendLimit for the
     // resting bid.
     let moved = engine
         .on_market_data_packet(MarketDataPacket::new(vec![
@@ -4159,7 +4245,7 @@ fn submit_reject_policy_rewrites_blocked_modify_to_cancel() {
             )),
         ]))
         .unwrap();
-    let modify_id = moved
+    let amend_id = moved
         .order_requests
         .iter()
         .find_map(|r| match r {
@@ -4170,7 +4256,7 @@ fn submit_reject_policy_rewrites_blocked_modify_to_cancel() {
         })
         .expect("expected Replace request on buy side");
 
-    // Reject the modify through the real order-event path (parent cancel
+    // Reject the amend through the real order-event path (parent cancel
     // rejected so it stays resting, child rejected so the identical order
     // enters its 5 s hold).
     engine
@@ -4182,7 +4268,7 @@ fn submit_reject_policy_rewrites_blocked_modify_to_cancel() {
                 transaction_hash: None,
             },
             OrderEvent::Rejected {
-                internal_order_id: modify_id,
+                internal_order_id: amend_id,
                 reason: RejectReason::PostOnlyWouldCross("post-only would cross".to_owned()),
                 timestamp: 3_500,
                 transaction_hash: None,
@@ -4191,7 +4277,7 @@ fn submit_reject_policy_rewrites_blocked_modify_to_cancel() {
         .unwrap();
 
     // Next signal update (midpoint 99.5125 -> same desired bid 99.49) retries
-    // the same ModifyLimit within the 5 s hold; the policy filter rewrites it
+    // the same AmendLimit within the 5 s hold; the policy filter rewrites it
     // into a Cancel of the stale resting bid.
     let retried = engine
         .on_market_data_packet(MarketDataPacket::new(vec![
@@ -4208,7 +4294,7 @@ fn submit_reject_policy_rewrites_blocked_modify_to_cancel() {
             .order_requests
             .iter()
             .any(|r| matches!(r, OrderRequest::Cancel(c) if c.internal_order_id == bid_id)),
-        "expected stale bid to be canceled when held ModifyLimit is retried, got {:?}",
+        "expected stale bid to be canceled when held AmendLimit is retried, got {:?}",
         retried.order_requests
     );
 }
@@ -4573,6 +4659,7 @@ fn engine_routes_end_of_packet_actor_decisions_before_impulse_reset() {
     let feed_indices = FeedIndices::new(&market_data);
     let feeds_crossed = vec![false; market_data.feeds.len()];
     let mut engine = StrategyEngine {
+        admit_order: None,
         market_data,
         strategy,
         order_manager: OrderManager::new("Strategy:test"),
@@ -4584,12 +4671,14 @@ fn engine_routes_end_of_packet_actor_decisions_before_impulse_reset() {
         resting_orders_dirty: true,
         own_resting_order_instruments: Vec::new(),
         own_resting_orders_dirty: true,
+        quote_breakdowns_enabled: false,
         held_for_unseeded_feeds: false,
         feed_indices,
         feeds_crossed,
         crossed_feeds: BTreeSet::new(),
         feeds_seen_valid: false,
         feed_invalid_since_seen_valid: false,
+        guarded_reference: false,
         submit_reject_policy: None,
         cancel_recovery: Default::default(),
         rate_limit_backoff: Default::default(),
@@ -5477,13 +5566,13 @@ fn a_crossed_book_cancels_each_quote_as_it_is_acknowledged() {
     );
 }
 
-/// The same crash end to end: a Quoter in `modify` mode reprices both quotes,
-/// the strategy shuts down while the modifies are in flight, and then the
+/// The same crash end to end: a Quoter in `amend` mode reprices both quotes,
+/// the strategy shuts down while the amends are in flight, and then the
 /// venue confirms them. Nothing can be canceled until the new orders are
 /// acknowledged, and then they are.
 #[test]
-fn shutdown_during_modifies_cancels_the_new_orders_once_acknowledged() {
-    // KURU2 takes a post-only modify Quoter and cancels by an ID only the ack
+fn shutdown_during_amends_cancels_the_new_orders_once_acknowledged() {
+    // KURU2 takes a post-only amend Quoter and cancels by an ID only the ack
     // provides.
     let mut runner = runner_with_quotes_on(
         "KURU2.MONUSDC",
@@ -5493,7 +5582,7 @@ fn shutdown_during_modifies_cancels_the_new_orders_once_acknowledged() {
                 "KURU2.MONUSDC",
                 CancelOrderIdentifier::VenueOrderId,
             ),
-        r#""price_change_mode": "modify", "post_only": true,"#,
+        r#""price_change_mode": "amend", "post_only": true,"#,
     );
     let parents = runner
         .venue
@@ -5527,7 +5616,7 @@ fn shutdown_during_modifies_cancels_the_new_orders_once_acknowledged() {
         .collect::<Vec<_>>();
     assert_eq!(replacements.len(), 2);
     assert!(reprice.action_records.iter().all(|record| {
-        record.action_type == ActionType::Modify && record.parent_internal_order_id.is_some()
+        record.action_type == ActionType::Amend && record.parent_internal_order_id.is_some()
     }));
 
     let shutdown_cycle = runner.request_shutdown_cancels(8).unwrap();
@@ -5556,12 +5645,12 @@ fn shutdown_during_modifies_cancels_the_new_orders_once_acknowledged() {
     );
 }
 
-/// On Hyperliquid a modify Quoter reprices again while its last modify is
-/// unanswered: the venue applies the new modify to the order the last one
+/// On Hyperliquid an amend Quoter reprices again while its last amend is
+/// unanswered: the venue applies the new amend to the order the last one
 /// left. Elsewhere it waits for the answer.
 #[test]
-fn a_modify_quoter_pipelines_reprices_only_where_the_venue_allows_it() {
-    for (instrument, pipelines) in [("HYPERLIQUID.MONUSDCP", true), ("CRYSTAL.MONUSDC", false)] {
+fn an_amend_quoter_pipelines_reprices_only_where_the_venue_allows_it() {
+    for (instrument, pipelines) in [("HYPERLIQUID.MONUSDCP", true), ("CRYSTAL.MONUSDC", false), ("ASTER.TESTUSDTP", true)] {
         let mut runner = runner_with_quotes_on(
             instrument,
             RuntimeBuildOptions::new(0.01)
@@ -5570,7 +5659,7 @@ fn a_modify_quoter_pipelines_reprices_only_where_the_venue_allows_it() {
                     instrument,
                     cancel_identifier_for_instrument(&InstrumentId::from(instrument)),
                 ),
-            r#""price_change_mode": "modify", "post_only": true,"#,
+            r#""price_change_mode": "amend", "post_only": true,"#,
         );
         let quotes = runner
             .venue
@@ -5622,14 +5711,48 @@ fn a_modify_quoter_pipelines_reprices_only_where_the_venue_allows_it() {
         if pipelines {
             assert!(
                 !second_parents.is_empty(),
-                "{instrument}: expected a pipelined modify"
+                "{instrument}: expected a pipelined amend"
             );
             assert!(
                 second_parents
                     .iter()
                     .all(|parent| first_children.contains(parent)),
-                "{instrument}: a pipelined modify names the new order of the last one"
+                "{instrument}: a pipelined amend names the new order of the last one"
             );
+            if instrument.starts_with("ASTER.") {
+                assert_eq!(second_parents.len(), 1);
+                assert!(matches!(&second.order_requests[0], OrderRequest::Replace(r)
+                    if r.submit.side == Side::Sell));
+                let third = runner.on_book_update(
+                    "REF.MONUSDC", BookUpdate::new(9, Side::Buy, 100.62, 0.0, 10_000.0),
+                ).unwrap();
+                assert!(third.order_requests.is_empty(), "{:?}", third.order_requests);
+                // A later signal supersedes the blocked target. Only the latest
+                // price should be sent when the head of the chain is confirmed.
+                let fourth = runner.on_book_update(
+                    "REF.MONUSDC", BookUpdate::new(10, Side::Buy, 100.65, 0.0, 10_000.0),
+                ).unwrap();
+                assert!(fourth.order_requests.is_empty());
+                for request in &first.order_requests {
+                    let OrderRequest::Replace(head) = request else { unreachable!() };
+                    let id = runner.engine.order_manager.orders()[&head.cancel.internal_order_id]
+                        .venue_order_id.clone().unwrap();
+                    for event in head.replacement().accepted(11, id, None) {
+                        runner.venue.push_event(event);
+                    }
+                }
+                let replies = runner.poll_venue().unwrap();
+                let resumed: Vec<_> = replies.iter().flat_map(|cycle| &cycle.order_requests).collect();
+                assert_eq!(resumed.len(), 2, "{resumed:?}");
+                for request in resumed {
+                    let OrderRequest::Replace(next) = request else { panic!("{request:?}") };
+                    assert!((next.submit.price - 100.825).abs() < 0.04, "{next:?}");
+                    let previous = if next.submit.side == Side::Sell { &second } else { &first };
+                    assert!(previous.order_requests.iter().any(|prev| matches!(prev,
+                        OrderRequest::Replace(tail)
+                            if tail.submit.internal_order_id == next.cancel.internal_order_id)));
+                }
+            }
         } else {
             assert!(
                 second.order_requests.is_empty(),
@@ -6658,4 +6781,71 @@ fn runtime_reevaluates_only_rejected_actor_on_cancel_rejected_when_stopped() {
             instrument: InstrumentId::from("KURU1.MONUSDC"),
         }]
     );
+}
+
+#[test]
+fn aster_cancel_during_two_pending_amends_retires_the_chain_before_requoting() {
+    let instrument = "ASTER.TESTUSDTP";
+    let mut runner = runner_with_quotes_on(
+        instrument,
+        RuntimeBuildOptions::new(0.01)
+            .with_strategy_id("Strategy:runner")
+            .with_cancel_identifier_for_instrument(
+                instrument,
+                cancel_identifier_for_instrument(&InstrumentId::from(instrument)),
+            ),
+        r#""price_change_mode": "amend", "post_only": true,"#,
+    );
+    let quotes = runner
+        .venue
+        .requests()
+        .iter()
+        .map(|request| request.internal_order_id().clone())
+        .collect::<Vec<_>>();
+    for (index, quote) in quotes.iter().enumerate() {
+        runner.venue.push_event(OrderEvent::Accepted {
+            timestamp: 6,
+            internal_order_id: quote.clone(),
+            venue_order_id: VenueOrderId::from(format!("venue-{index}")),
+            transaction_hash: None,
+        });
+    }
+    runner.poll_venue().unwrap();
+
+    let first = runner
+        .on_book_update(
+            "REF.MONUSDC",
+            BookUpdate::new(7, Side::Buy, 100.2, 100.0, 10_000.0),
+        )
+        .unwrap();
+    let second = runner.on_book_update(
+        "REF.MONUSDC", BookUpdate::new(8, Side::Buy, 100.6, 100.2, 10_000.0),
+    ).unwrap();
+    let outward = |requests: &[OrderRequest]| requests.iter().find_map(|request| match request {
+        OrderRequest::Replace(change) if change.submit.side == Side::Sell => Some(change.clone()),
+        _ => None,
+    }).unwrap();
+    let head = outward(&first.order_requests);
+    let tail = outward(&second.order_requests);
+    let unsafe_move = runner.on_book_update(
+        "REF.MONUSDC", BookUpdate::new(9, Side::Buy, 100.7, 0.0, 10_000.0),
+    ).unwrap();
+    assert!(matches!(unsafe_move.order_requests.as_slice(), [OrderRequest::Cancel(c)]
+        if c.internal_order_id == tail.submit.internal_order_id));
+    runner.venue.push_event(OrderEvent::CancelAccepted {
+        timestamp: 10, internal_order_id: head.cancel.internal_order_id.clone(), transaction_hash: None,
+    });
+    runner.venue.push_event(tail.replacement().parent_gone(10, None));
+    runner.venue.push_event(head.replacement().parent_gone(10, None));
+    let cycles = runner.poll_venue().unwrap();
+    for id in [&head.cancel.internal_order_id,&head.submit.internal_order_id,&tail.submit.internal_order_id] {
+        assert!(!runner.engine.order_manager.orders()[id].is_open());
+    }
+    let changed = runner.on_book_update(
+        "REF.MONUSDC", BookUpdate::new(11, Side::Buy, 100.71, 0.0, 10_000.0),
+    ).unwrap();
+    let reentries = cycles.iter().flat_map(|cycle| &cycle.order_requests)
+        .chain(changed.order_requests.iter()).filter(|request|
+            matches!(request, OrderRequest::Submit(q) if q.side == Side::Sell)).count();
+    assert_eq!(reentries,1);
 }

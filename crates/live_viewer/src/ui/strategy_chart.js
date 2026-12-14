@@ -68,32 +68,35 @@ function niceTicks(min, max, count = 5) {
   return ticks;
 }
 
+const PROJECT_OFFSET_MS = 8 * 60 * 60 * 1000;
+
+function projectTimestamp(ms) {
+  return new Date(ms + PROJECT_OFFSET_MS).toISOString().slice(0, -1).replace("T", " ");
+}
+
 function timeTicks(t0, t1, maxTicks = 8) {
   const step = CHART_TIME_STEPS_MS.find(candidate => (t1 - t0) / candidate <= maxTicks)
-    ?? CHART_TIME_STEPS_MS[CHART_TIME_STEPS_MS.length - 1];
-  // Align to local clock times: offset by the zone so 10:00 lands on a tick.
-  const offset = new Date(t0).getTimezoneOffset() * 60 * 1000;
+    ?? Math.ceil((t1 - t0) / maxTicks / 86400000) * 86400000;
+  const offset = -PROJECT_OFFSET_MS;
   const ticks = [];
   for (let t = Math.ceil((t0 - offset) / step) * step + offset; t <= t1; t += step) ticks.push(t);
   return ticks;
 }
 
 function formatChartTime(ms) {
-  const date = new Date(ms);
-  const pad = value => String(value).padStart(2, "0");
-  return `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  return projectTimestamp(ms).slice(11, 16);
 }
 
 function formatChartValue(value) {
   if (!Number.isFinite(value)) return "";
-  const digits = Math.abs(value) >= 100 ? 0 : 2;
+  const digits = Math.abs(value) >= 100 ? 2 : Math.abs(value) > 0 && Math.abs(value) < 1 ? 6 : 2;
   return value.toFixed(digits);
 }
 
-/// Enough decimals that neighbouring ticks never print the same.
-function formatChartTick(value, step) {
-  const digits = Math.min(6, Math.max(0, -Math.floor(Math.log10(step) + 1e-9)));
-  return (Math.abs(value) < step / 2 ? 0 : value).toFixed(digits);
+function formatChartTick(value, step, maxDigits = 6) {
+  const digits = Math.min(maxDigits, Math.max(0, -Math.floor(Math.log10(step) + 1e-9)));
+  const label = (Math.abs(value) < step / 2 ? 0 : value).toFixed(digits);
+  return Number(label) === 0 ? (0).toFixed(digits) : label;
 }
 
 /// The plot's scales, kept on the SVG so hover can map a pointer back to time.
@@ -111,7 +114,7 @@ function chartScales(width, xDomain, yDomain) {
   };
 }
 
-function linePath(values, scales) {
+function linePath(values, scales, stepped) {
   let path = "";
   let drawing = false;
   for (const value of values) {
@@ -121,7 +124,7 @@ function linePath(values, scales) {
     }
     const x = scales.x(value.t).toFixed(1);
     const y = scales.y(value.v).toFixed(1);
-    path += `${drawing ? "L" : "M"}${x},${y}`;
+    path += drawing && stepped ? `H${x}V${y}` : `${drawing ? "L" : "M"}${x},${y}`;
     drawing = true;
   }
   return path;
@@ -145,17 +148,22 @@ function renderLineChartSvg({ width, xDomain, chart, series, ariaLabel }) {
   const yDomain = [yTicks[0] ?? -1, yTicks[yTicks.length - 1] ?? 1];
   const scales = chartScales(width, xDomain, yDomain);
   const buckets = Math.max(50, Math.floor(scales.right - scales.left));
+  const formatTick = tick => formatChartTick(tick, yTicks[1] - yTicks[0], 2);
+  const shownTickLabels = new Set(yTicks.includes(0) ? [formatTick(0)] : []);
   const grid = yTicks.map(tick => {
     const y = scales.y(tick).toFixed(1);
+    const label = formatTick(tick);
+    const showLabel = tick === 0 || !shownTickLabels.has(label);
+    shownTickLabels.add(label);
     return `<line class="chart-grid${tick === 0 ? " chart-zero" : ""}" x1="${scales.left}" x2="${scales.right}" y1="${y}" y2="${y}"></line>
-      <text class="chart-tick" x="${scales.left - 8}" y="${y}" text-anchor="end" dominant-baseline="middle">${formatChartTick(tick, yTicks[1] - yTicks[0])}</text>`;
+      ${showLabel ? `<text class="chart-tick" x="${scales.left - 8}" y="${y}" text-anchor="end" dominant-baseline="middle">${label}</text>` : ""}`;
   }).join("");
   const xAxis = timeTicks(...xDomain).map(tick => {
     const x = scales.x(tick).toFixed(1);
-    return `<text class="chart-tick" x="${x}" y="${scales.bottom + 16}" text-anchor="middle">${formatChartTime(tick)}</text>`;
+    return `<text class="chart-tick" x="${x}" y="${scales.bottom + 16}" text-anchor="middle">${xDomain[1] - xDomain[0] > 86400000 ? projectTimestamp(tick).slice(5, 10) : formatChartTime(tick)}</text>`;
   }).join("");
   const lines = series.map(line =>
-    `<path class="chart-line ${line.className}" d="${linePath(downsampleMinMax(line.values, buckets), scales)}"></path>`,
+    `<path class="chart-line ${line.className}" d="${linePath(downsampleMinMax(line.values, buckets), scales, chart === "markout")}"></path>`,
   ).join("");
   return `<svg class="chart-svg" data-chart="${chart}" width="${width}" height="${CHART_HEIGHT}" viewBox="0 0 ${width} ${CHART_HEIGHT}" role="img" aria-label="${ariaLabel}"
       data-left="${scales.left}" data-right="${scales.right}" data-t0="${xDomain[0]}" data-t1="${xDomain[1]}"
@@ -468,7 +476,7 @@ function marketPriceTicks(yMin, yMax, tickSize, plotH) {
 }
 
 function drawMarketCanvas(canvas, tooltipEl, opts) {
-  const { entry, stratId, windowMs, nowMs, compact, hover, formatPrice, domMapper, showOrders = true } = opts;
+  const { entry, stratId, windowMs, nowMs, compact, hover, formatPrice, formatTick = formatPrice, domMapper, showOrders = true } = opts;
   if (!canvas || !entry) return;
   const rect = canvas.getBoundingClientRect();
   if (rect.width < 10 || rect.height < 10) return;
@@ -485,17 +493,6 @@ function drawMarketCanvas(canvas, tooltipEl, opts) {
 
   const width = rect.width;
   const height = rect.height;
-  const aligned = Boolean(domMapper);
-  const pad = aligned
-    ? { top: domMapper.plotTop, right: 0, bottom: 22, left: 6 }
-    : compact
-      ? { top: 8, right: 64, bottom: 20, left: 8 }
-      : { top: 10, right: 68, bottom: 22, left: 10 };
-  const plotW = Math.max(10, width - pad.left - pad.right);
-  const plotH = aligned
-    ? Math.max(10, Math.min(height - pad.bottom, domMapper.plotBottom) - pad.top)
-    : Math.max(10, height - pad.top - pad.bottom);
-
   const cs = getComputedStyle(document.documentElement);
   const colors = {
     bid: cs.getPropertyValue("--bid").trim() || "#60a5fa",
@@ -523,35 +520,52 @@ function drawMarketCanvas(canvas, tooltipEl, opts) {
   let yMin = Infinity;
   let yMax = -Infinity;
 
+  for (let i = visStart; i < samples.length; i++) {
+    const s = samples[i];
+    if (s.bid != null && s.bid < yMin) yMin = s.bid;
+    if (s.bid != null && s.bid > yMax) yMax = s.bid;
+    if (s.ask != null && s.ask < yMin) yMin = s.ask;
+    if (s.ask != null && s.ask > yMax) yMax = s.ask;
+    if (stratId && s.fvs[stratId] != null) {
+      const fv = s.fvs[stratId];
+      if (fv < yMin) yMin = fv;
+      if (fv > yMax) yMax = fv;
+    }
+  }
+  if (showOrders && orderStore) {
+    for (const o of orderStore.history) {
+      if (o.endMs != null && o.endMs < t0) continue;
+      if (o.price < yMin) yMin = o.price;
+      if (o.price > yMax) yMax = o.price;
+    }
+  }
+  if (fillStore) {
+    for (const f of fillStore.events) {
+      if (f.t < t0) continue;
+      if (f.price < yMin) yMin = f.price;
+      if (f.price > yMax) yMax = f.price;
+    }
+  }
+  const aligned = domMapper && domMapper.anchors[0].px >= yMax
+    && domMapper.anchors[domMapper.anchors.length - 1].px <= yMin
+    && domMapper.plotTop < height / 2 && domMapper.plotBottom <= height;
+  const pad = aligned
+    ? { top: domMapper.plotTop, right: 0, bottom: 22, left: 6 }
+    : compact
+      ? { top: 8, right: 64, bottom: 20, left: 8 }
+      : { top: 10, right: 68, bottom: 22, left: 10 };
+  const plotW = Math.max(10, width - pad.left - pad.right);
+  const plotH = aligned
+    ? Math.max(10, Math.min(height - pad.bottom, domMapper.plotBottom) - pad.top)
+    : Math.max(10, height - pad.top - pad.bottom);
+
+  if (canvas.parentElement) {
+    canvas.parentElement.dataset.leftPad = String(pad.left);
+    canvas.parentElement.dataset.rightPad = String(pad.right);
+  }
   if (aligned) {
     yOf = domMapper.yOf;
   } else {
-    for (let i = visStart; i < samples.length; i++) {
-      const s = samples[i];
-      if (s.bid != null && s.bid < yMin) yMin = s.bid;
-      if (s.bid != null && s.bid > yMax) yMax = s.bid;
-      if (s.ask != null && s.ask < yMin) yMin = s.ask;
-      if (s.ask != null && s.ask > yMax) yMax = s.ask;
-      if (stratId && s.fvs[stratId] != null) {
-        const fv = s.fvs[stratId];
-        if (fv < yMin) yMin = fv;
-        if (fv > yMax) yMax = fv;
-      }
-    }
-    if (showOrders && orderStore) {
-      for (const o of orderStore.history) {
-        if (o.endMs != null && o.endMs < t0) continue;
-        if (o.price < yMin) yMin = o.price;
-        if (o.price > yMax) yMax = o.price;
-      }
-    }
-    if (fillStore) {
-      for (const f of fillStore.events) {
-        if (f.t < t0) continue;
-        if (f.price < yMin) yMin = f.price;
-        if (f.price > yMax) yMax = f.price;
-      }
-    }
     if (!Number.isFinite(yMin) || !Number.isFinite(yMax)) {
       ctx.font = `11px ${colors.mono}`;
       ctx.fillStyle = colors.muted;
@@ -606,6 +620,7 @@ function drawMarketCanvas(canvas, tooltipEl, opts) {
     }
   } else {
     const { ticks } = marketPriceTicks(yMin, yMax, entry.tickSize, plotH);
+    const shownTickLabels = new Set();
     for (const tick of ticks) {
       const y = Math.round(yOf(tick.value)) + 0.5;
       if (y < pad.top + 3 || y > pad.top + plotH - 3) continue;
@@ -617,7 +632,11 @@ function drawMarketCanvas(canvas, tooltipEl, opts) {
       ctx.stroke();
       ctx.restore();
       if (tick.showLabel) {
-        ctx.fillText(formatPrice(tick.value), pad.left + plotW + 5, y + 3);
+        const label = formatTick(tick.value);
+        if (!shownTickLabels.has(label)) {
+          ctx.fillText(label, pad.left + plotW + 5, y + 3);
+          shownTickLabels.add(label);
+        }
       }
     }
   }
@@ -630,7 +649,7 @@ function drawMarketCanvas(canvas, tooltipEl, opts) {
     ctx.moveTo(x, pad.top);
     ctx.lineTo(x, pad.top + plotH);
     ctx.stroke();
-    const label = new Date(t).toTimeString().slice(0, 5);
+    const label = formatChartTime(t);
     const lx = Math.min(width - 34, Math.max(pad.left, x - 14));
     ctx.fillText(label, lx, pad.top + plotH + 14);
   }
@@ -740,14 +759,14 @@ function drawMarketCanvas(canvas, tooltipEl, opts) {
     ctx.stroke();
     ctx.setLineDash([]);
 
-    let nearest = samples[visStart];
-    let bestDiff = Infinity;
-    for (let i = visStart; i < samples.length; i++) {
-      const diff = Math.abs(samples[i].t - hoverT);
-      if (diff < bestDiff) { bestDiff = diff; nearest = samples[i]; }
+    // A step stays at its last observed price until the next update.
+    let nearest;
+    for (let i = visStart; i < samples.length && samples[i].t <= hoverT; i++) {
+      nearest = samples[i];
     }
+    if (tooltipEl) tooltipEl.hidden = !nearest;
     if (nearest && tooltipEl) {
-      const lines = [new Date(nearest.t).toTimeString().slice(0, 8)];
+      const lines = [projectTimestamp(hoverT).slice(11, 19) + " · USDT"];
       if (nearest.ask != null) lines.push(`Ask: ${formatPrice(nearest.ask)}`);
       if (nearest.bid != null) {
         const spr = nearest.ask != null && nearest.bid > 0
@@ -767,7 +786,7 @@ function drawMarketCanvas(canvas, tooltipEl, opts) {
       }
       if (showOrders && orderStore) {
         const activeAtT = orderStore.history.filter(
-          o => o.startMs <= nearest.t && (o.endMs == null || o.endMs >= nearest.t)
+          o => o.startMs <= hoverT && (o.endMs == null || o.endMs >= hoverT)
         );
         if (activeAtT.length > 0) {
           lines.push(`Orders: ${activeAtT.map(o => `${o.side[0].toUpperCase()}@${formatPrice(o.price)}`).join(", ")}`);

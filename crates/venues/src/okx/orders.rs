@@ -11,7 +11,7 @@
 //! to 20 (`batch-cancel-orders`, `batch-amend-orders`, `batch-orders`),
 //! cancels first, then amends, then placements.
 //!
-//! An amend (`batch-amend-orders` with `cxlOnFail: false`) modifies the order
+//! An amend (`batch-amend-orders` with `cxlOnFail: false`) amends the order
 //! in place, keeping its `clOrdId` and `ordId`. On success, the adapter
 //! transitions the order's `internal_order_id` from parent to child, emitting
 //! `CancelAccepted(parent)` + `Accepted(child)`. On refusal, the parent stays

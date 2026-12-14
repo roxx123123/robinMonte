@@ -1,15 +1,15 @@
 use crate::filter::EventTypeFilter;
 use monte_market_data::recorder_common::env_var_any;
 use anyhow::{Context, Result, anyhow, bail};
-use chrono::{NaiveDate, NaiveTime, TimeZone, Utc};
+use chrono::{NaiveDate, NaiveTime, FixedOffset, TimeZone};
 use std::path::PathBuf;
 
 #[derive(Debug)]
 pub(crate) struct Args {
     pub(crate) instrument: String,
     pub(crate) date: NaiveDate,
-    pub(crate) start_time: NaiveTime,
-    pub(crate) stop_time: NaiveTime,
+    pub(crate) start_time: (NaiveTime, FixedOffset),
+    pub(crate) stop_time: (NaiveTime, FixedOffset),
     pub(crate) event_filter: EventTypeFilter,
     pub(crate) market_data_root: PathBuf,
     pub(crate) native_bbo: bool,
@@ -102,6 +102,7 @@ fn print_usage() {
     eprintln!(
         "usage: feed_replay --instrument EXCHANGE.SYMBOL --date YYYY-MM-DD --start-time HH:MM[:SS[.frac]] --stop-time HH:MM[:SS[.frac]] [--native-bbo] [--type trade|trades|bbo|bbo_quantity|bbo_price|all]... [--market-data-root PATH]"
     );
+    eprintln!("  Times default to UTC+8. Append Z for UTC.");
     eprintln!("  --native-bbo reads the separate Aster or Binance USD-M one-level archive.");
     eprintln!();
     eprintln!("book output:");
@@ -127,17 +128,18 @@ where
         .ok_or_else(|| anyhow!("{flag} requires a value"))
 }
 
-fn parse_time(value: &str) -> Result<NaiveTime> {
-    let normalized = value.trim_end_matches('Z');
+fn parse_time(value: &str) -> Result<(NaiveTime, FixedOffset)> {
+    let (normalized, hours) = value.strip_suffix('Z').map_or((value.trim_end_matches("+08:00"), 8), |utc| (utc, 0));
     NaiveTime::parse_from_str(normalized, "%H:%M:%S%.f")
         .or_else(|_| NaiveTime::parse_from_str(normalized, "%H:%M"))
-        .with_context(|| format!("invalid time {value}; expected HH:MM or HH:MM:SS[.frac] UTC"))
+        .map(|time| (time, FixedOffset::east_opt(hours * 3600).unwrap()))
+        .with_context(|| format!("invalid time {value}; expected HH:MM or HH:MM:SS[.frac] (default UTC+8, Z for UTC)"))
 }
 
-fn timestamp_ns(date: NaiveDate, time: NaiveTime) -> Result<i64> {
-    let dt = Utc.from_utc_datetime(&date.and_time(time));
+fn timestamp_ns(date: NaiveDate, (time, zone): (NaiveTime, FixedOffset)) -> Result<i64> {
+    let dt = zone.from_local_datetime(&date.and_time(time)).unwrap();
     dt.timestamp_nanos_opt()
-        .ok_or_else(|| anyhow!("timestamp out of range for {date} {time} UTC"))
+        .ok_or_else(|| anyhow!("timestamp out of range for {date} {time} {zone}"))
 }
 
 #[cfg(test)]

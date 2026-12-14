@@ -50,7 +50,8 @@ pub enum PriceChangeMode {
     CancelAndSubmit,
     #[serde(alias = "submit-then-cancel")]
     SubmitThenCancel,
-    Modify,
+    #[serde(alias = "modify")]
+    Amend,
 }
 
 /// One set of position limits, local or global, in iterations of the

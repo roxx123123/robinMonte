@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 enum Step {
     SubmitLimit { side: Side, price_ticks: u16, qty_tenths: u16 },
     SubmitIoc { side: Side, price_ticks: u16, qty_tenths: u16 },
-    Modify { idx: usize, new_price_ticks: u16, new_qty_tenths: u16 },
+    Amend { idx: usize, new_price_ticks: u16, new_qty_tenths: u16 },
     Cancel { idx: usize },
     Accept { idx: usize },
     Reject { idx: usize },
@@ -35,7 +35,7 @@ fn step_strategy() -> impl Strategy<Value = Step> {
         2 => (side_strategy(), 10u16..=30, 1u16..=20)
             .prop_map(|(side, price_ticks, qty_tenths)| Step::SubmitIoc { side, price_ticks, qty_tenths }),
         2 => (0usize..8, 10u16..=30, 1u16..=20)
-            .prop_map(|(idx, new_price_ticks, new_qty_tenths)| Step::Modify { idx, new_price_ticks, new_qty_tenths }),
+            .prop_map(|(idx, new_price_ticks, new_qty_tenths)| Step::Amend { idx, new_price_ticks, new_qty_tenths }),
         2 => (0usize..8).prop_map(|idx| Step::Cancel { idx }),
         3 => (0usize..8).prop_map(|idx| Step::Accept { idx }),
         1 => (0usize..8).prop_map(|idx| Step::Reject { idx }),
@@ -157,13 +157,13 @@ proptest! {
                         }
                     }
                 }
-                Step::Modify { idx, new_price_ticks, new_qty_tenths } => {
+                Step::Amend { idx, new_price_ticks, new_qty_tenths } => {
                     let side = if idx.is_multiple_of(2) {
                         Side::Buy
                     } else {
                         Side::Sell
                     };
-                    let intent = OrderIntent::ModifyLimit {
+                    let intent = OrderIntent::AmendLimit {
                         actor_id: actor.clone(),
                         instrument: instrument.clone(),
                         side,

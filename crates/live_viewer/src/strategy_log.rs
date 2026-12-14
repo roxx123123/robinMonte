@@ -3,10 +3,12 @@
 //! per strategy, formatted for display, and notes session restarts and dropped
 //! batches inline.
 
+use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 
 const LOG_CAPACITY: usize = 2000;
+const ORDER_STATUS_UNCONFIRMED: &str = "Order status unconfirmed";
 /// Longest suffix first, so `AUSD` is not read as `A` + `USD`.
 const QUOTE_SYMBOLS: &[&str] = &["AUSD", "USDC", "USDT", "USD"];
 
@@ -28,6 +30,8 @@ pub(crate) struct StrategyLogEntry {
     pub(crate) side: Option<String>,
     pub(crate) price: Option<f64>,
     pub(crate) quantity: Option<f64>,
+    #[serde(default)]
+    pub(crate) left_book: bool,
     pub(crate) message: Option<String>,
     pub(crate) transaction_hash: Option<String>,
     /// A reject's reason code; bots from before it was published send none.
@@ -48,7 +52,16 @@ pub(crate) struct ViewerLogLine {
     pub(crate) side: Option<String>,
     pub(crate) internal_order_id: Option<String>,
     pub(crate) transaction_hash: Option<String>,
-    /// Carried through so the client can leave a cancel or modify refused
+    #[serde(skip)]
+    quantity: Option<f64>,
+    #[serde(skip)]
+    left_book: bool,
+    #[serde(skip)]
+    pending_since: Option<Instant>,
+    // Increasing versions replace the same row in history and on the event stream.
+    pub(crate) revision: u8,
+    pub(crate) resolution: Option<&'static str>,
+    /// Carried through so the client can leave a cancel or amend refused
     /// because the order had filled out of its error count.
     pub(crate) reject_reason: Option<String>,
 }
@@ -63,6 +76,7 @@ struct StrategyLogState {
     session_id: String,
     last_sequence: u64,
     lines: VecDeque<ViewerLogLine>,
+    session_start: u64,
 }
 
 impl StrategyLogs {
@@ -96,13 +110,33 @@ impl StrategyLogs {
                 internal_order_id: None,
                 transaction_hash: None,
                 reject_reason: None,
+                quantity: None, left_book: false, pending_since: None, revision: 0, resolution: None,
             });
         }
-        for entry in batch.entries {
+        for mut entry in batch.entries {
+            // Older publishers reported every transition into Stopped as an error.
+            if entry.kind == "error" && entry.message.as_deref()
+                .and_then(|message| message.strip_prefix("strategy mode "))
+                .and_then(|change| change.split_once(" -> Stopped: "))
+                .is_some_and(|(_, reason)| monte_core::strategy_telemetry::expected_stop_reason(reason))
+            {
+                entry.kind = "info".into();
+            }
+            let pending = entry.kind == "cancel_reject"
+                && entry.reject_reason.as_deref() == Some("order_not_live")
+                && entry.internal_order_id.is_some()
+                && entry.instrument.as_deref().is_some_and(|i| i.starts_with("ASTER."));
+            let filled = entry.kind == "cancel_reject"
+                && entry.reject_reason.as_deref() == Some("order_already_filled");
             added.push(ViewerLogLine {
                 id: self.next_line_id(),
+                quantity: entry.quantity,
+                left_book: entry.left_book,
+                pending_since: pending.then(Instant::now),
+                revision: 0,
+                resolution: if pending { Some("Awaiting order status") } else if filled { Some("Already filled") } else { None },
                 timestamp_ns: entry.timestamp_ns,
-                level: entry_level(&entry.kind),
+                level: if pending { "warn" } else if filled { "info" } else { entry_level(&entry.kind) },
                 text: format_entry(&entry),
                 kind: entry.kind,
                 side: entry.side,
@@ -119,13 +153,86 @@ impl StrategyLogs {
                 session_id: String::new(),
                 last_sequence: 0,
                 lines: VecDeque::new(),
+                session_start: 0,
             });
+        if state.session_id != batch.session_id {
+            state.session_start = added.first().map_or(self.next_id + 1, |l| l.id);
+        }
         state.session_id = batch.session_id;
         state.last_sequence = batch.sequence;
         state.lines.extend(added.iter().cloned());
         let excess = state.lines.len().saturating_sub(LOG_CAPACITY);
         state.lines.drain(..excess);
+        let affected: std::collections::BTreeSet<_> = added
+            .iter()
+            .filter(|line| {
+                line.pending_since.is_some()
+                    || matches!(
+                        line.kind.as_str(),
+                        "fill" | "ack" | "amend_ack" | "cancel_ack" | "expired"
+                    )
+            })
+            .filter_map(|line| line.internal_order_id.clone())
+            .collect();
+        for order in affected {
+            let matching = || state.lines.iter().rev().take_while(|l| l.id >= state.session_start)
+                .filter(|l| l.internal_order_id.as_deref() == Some(order.as_str()));
+            if !matching().any(ViewerLogLine::awaiting_order_status) {
+                continue;
+            }
+            let mut resolution = None;
+            let mut accepted = None;
+            let mut filled = 0.0;
+            for l in matching() {
+                match l.kind.as_str() {
+                    "cancel_ack" => {
+                        resolution.get_or_insert("Already canceled");
+                    }
+                    "expired" => {
+                        resolution.get_or_insert("Already expired");
+                    }
+                    "fill" if l.left_book => {
+                        resolution = Some("Already filled");
+                        break;
+                    }
+                    "ack" | "amend_ack" => accepted = l.quantity,
+                    "fill" => filled += l.quantity.unwrap_or(0.0),
+                    _ => (),
+                }
+            }
+            // Older workers only publish fill quantities, so keep matching those against the ack.
+            if resolution.is_none()
+                && accepted.is_some_and(|q| q > 0.0 && (q - filled).abs() <= 1e-10 * q)
+            {
+                resolution = Some("Already filled");
+            }
+            if let Some(resolution) = resolution {
+                for line in state.lines.iter_mut().rev().take_while(|l| l.id >= state.session_start) {
+                    if line.internal_order_id.as_deref() == Some(&order)
+                        && line.awaiting_order_status()
+                    {
+                        line.resolve("info", resolution);
+                        added.push(line.clone());
+                    }
+                }
+            }
+        }
         added
+    }
+
+    pub(crate) fn expire_pending(&mut self, now: Instant) -> Vec<(String, Vec<ViewerLogLine>)> {
+        let mut updates = Vec::new();
+        for (strategy, state) in &mut self.by_strategy {
+            let mut changed = Vec::new();
+            for line in &mut state.lines {
+                if line.pending_since.is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(10)) {
+                    line.resolve("error", ORDER_STATUS_UNCONFIRMED);
+                    changed.push(line.clone());
+                }
+            }
+            if !changed.is_empty() { updates.push((strategy.clone(), changed)); }
+        }
+        updates
     }
 
     pub(crate) fn lines(&self, strategy_id: &str) -> Vec<ViewerLogLine> {
@@ -141,9 +248,22 @@ impl StrategyLogs {
     }
 }
 
+impl ViewerLogLine {
+    fn awaiting_order_status(&self) -> bool {
+        self.pending_since.is_some() || self.resolution == Some(ORDER_STATUS_UNCONFIRMED)
+    }
+
+    fn resolve(&mut self, level: &'static str, resolution: &'static str) {
+        self.level = level;
+        self.resolution = Some(resolution);
+        self.pending_since = None;
+        self.revision += 1;
+    }
+}
+
 fn entry_level(kind: &str) -> &'static str {
     match kind {
-        "reject" | "cancel_reject" | "modify_reject" | "error" => "error",
+        "reject" | "cancel_reject" | "amend_reject" | "error" => "error",
         "warn" => "warn",
         _ => "info",
     }
@@ -155,15 +275,16 @@ pub(crate) fn format_entry(entry: &StrategyLogEntry) -> String {
     let (action, rejected) = match entry.kind.as_str() {
         "ack" => ("ACK SUB", false),
         "cancel_ack" => ("ACK CXL", false),
-        "modify_ack" => ("ACK MOD", false),
+        "expired" => ("EXPIRED", false),
+        "amend_ack" => ("ACK AMEND", false),
         // Bots that log the action itself rather than the venue's ack.
         "submit" => ("SUB", false),
         "cancel" => ("CXL", false),
-        "modify" => ("MOD", false),
+        "amend" => ("AMEND", false),
         "fill" => ("FILL", false),
         "reject" => ("SUB", true),
         "cancel_reject" => ("CXL", true),
-        "modify_reject" => ("MOD", true),
+        "amend_reject" => ("AMEND", true),
         "error" => {
             return format!("ERROR {}", entry.message.as_deref().unwrap_or("unknown"));
         }
@@ -246,6 +367,7 @@ mod tests {
             instrument: Some("KURU1.MONUSDC".to_owned()),
             side: Some(side.to_owned()),
             price: Some(price),
+            left_book: false,
             quantity: Some(quantity),
             message: None,
             transaction_hash: None,
@@ -288,16 +410,16 @@ mod tests {
             format_entry(&entry("cancel_ack", "sell", 0.0345, 12.5)),
             "ACK CXL Ask 12.5 MON @ 0.0345 USDC"
         );
-        let mut modify = entry("modify_ack", "buy", 0.0342, 100.0);
-        modify.message = Some("replaces Strategy:test|Quoter:q1|buy|1".to_owned());
-        assert_eq!(format_entry(&modify), "ACK MOD Bid 100 MON @ 0.0342 USDC");
-        let mut rejected = entry("modify_reject", "buy", 0.0342, 100.0);
+        let mut amend = entry("amend_ack", "buy", 0.0342, 100.0);
+        amend.message = Some("replaces Strategy:test|Quoter:q1|buy|1".to_owned());
+        assert_eq!(format_entry(&amend), "ACK AMEND Bid 100 MON @ 0.0342 USDC");
+        let mut rejected = entry("amend_reject", "buy", 0.0342, 100.0);
         rejected.message = Some("transaction reverted: PostOnlyError()".to_owned());
         assert_eq!(
             format_entry(&rejected),
-            "REJ MOD Bid 100 MON @ 0.0342 USDC: transaction reverted: PostOnlyError()"
+            "REJ AMEND Bid 100 MON @ 0.0342 USDC: transaction reverted: PostOnlyError()"
         );
-        assert_eq!(entry_level("modify_reject"), "error");
+        assert_eq!(entry_level("amend_reject"), "error");
     }
 
     #[test]
@@ -416,6 +538,80 @@ mod tests {
             "order_already_filled"
         );
         assert_eq!(lines[1].reject_reason, None);
+    }
+
+    #[test]
+    fn cancel_race_requires_full_fill_in_the_same_session() {
+        let mut logs = StrategyLogs::default();
+        let mut reject = entry("cancel_reject", "buy", 1.0, 0.0);
+        reject.instrument = Some("ASTER.TESTUSDTP".into());
+        reject.reject_reason = Some("order_not_live".into());
+        let ack = entry("ack", "buy", 1.0, 2.0);
+        let fill = entry("fill", "buy", 1.0, 1.0);
+        let lines = logs.apply(batch("one", 1, vec![ack.clone(), reject.clone(), fill.clone()]));
+        let id = lines[1].id;
+        assert_eq!(lines[1].level, "warn");
+        let expired = logs.expire_pending(Instant::now() + Duration::from_secs(11));
+        assert_eq!((expired[0].1[0].id, expired[0].1[0].level), (id, "error"));
+        let updates = logs.apply(batch("one", 2, vec![fill.clone()]));
+        assert_eq!((updates[1].id, updates[1].level), (id, "info"));
+        let fresh = logs.apply(batch("two", 1, vec![reject.clone()]));
+        assert_eq!(fresh.last().unwrap().level, "warn");
+        let updates = logs.apply(batch("three", 1, vec![ack, fill.clone(), fill, reject]));
+        assert_eq!(updates.last().unwrap().level, "info");
+        assert_eq!(updates.last().unwrap().resolution, Some("Already filled"));
+    }
+
+    #[test]
+    fn cancel_race_resolves_after_expiration_or_confirmed_cancel() {
+        let mut reject = entry("cancel_reject", "sell", 1.0, 1.0);
+        reject.instrument = Some("ASTER.TESTUSDTP".into());
+        reject.reject_reason = Some("order_not_live".into());
+        reject.message = Some("HTTP 400 Bad Request, code Some(-2011)".into());
+
+        for (kind, resolution) in [
+            ("expired", "Already expired"),
+            ("cancel_ack", "Already canceled"),
+        ] {
+            let mut logs = StrategyLogs::default();
+            let terminal = entry(kind, "sell", 1.0, 1.0);
+            let ack = entry("ack", "sell", 1.0, 2.0);
+            let partial_fill = entry("fill", "sell", 1.0, 1.0);
+            let lines = logs.apply(batch("one", 1, vec![ack, partial_fill, reject.clone()]));
+            let original = &lines[2];
+            assert_eq!(original.level, "warn");
+            let timeout = logs.expire_pending(Instant::now() + Duration::from_secs(11));
+            assert_eq!(timeout[0].1[0].level, "error");
+
+            let updates = logs.apply(batch("one", 2, vec![terminal]));
+            let resolved = &updates[1];
+            assert_eq!(resolved.id, original.id);
+            assert_eq!(resolved.level, "info");
+            assert_eq!(resolved.resolution, Some(resolution));
+            assert_eq!(resolved.text, original.text);
+            assert_eq!(resolved.reject_reason, original.reject_reason);
+
+            let repeated = logs.apply(batch("one", 3, vec![reject.clone()]));
+            assert_eq!(repeated.last().unwrap().resolution, Some(resolution));
+            assert_eq!(repeated.last().unwrap().level, "info");
+
+            let new_session = logs.apply(batch("two", 1, vec![reject.clone()]));
+            assert_eq!(new_session.last().unwrap().level, "warn");
+        }
+    }
+
+    #[test]
+    fn terminal_fill_can_resolve_cancel_without_an_ack_in_the_buffer() {
+        let mut logs = StrategyLogs::default();
+        let mut reject = entry("cancel_reject", "buy", 1.0, 0.0);
+        reject.instrument = Some("ASTER.TESTUSDTP".into());
+        reject.reject_reason = Some("order_not_live".into());
+        let mut fill = entry("fill", "buy", 1.0, 1.0);
+        fill.left_book = true;
+        let lines = logs.apply(batch("one", 1, vec![fill, reject]));
+        let resolved = lines.last().unwrap();
+        assert_eq!(resolved.level, "info");
+        assert_eq!(resolved.resolution, Some("Already filled"));
     }
 
     #[test]

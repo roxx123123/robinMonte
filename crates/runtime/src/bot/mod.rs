@@ -56,6 +56,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+mod bbo_guard;
 mod envelope_timing;
 mod feed_silence;
 mod kuru_live;
@@ -334,6 +335,7 @@ fn run_shadow_live(
         .map_err(|error| CliError::Shadow(format!("{error:#}")))?;
     let mut stats = ShadowLiveStats::default();
     let comms = start_strategy_comms(config, prod_strategy_id, &settings, &output)?;
+    runtime.runner.engine.enable_quote_breakdowns();
     runtime.strategy_log.attach(&comms);
     runtime
         .strategy_log
@@ -983,6 +985,9 @@ impl ShadowRuntime {
                     .map_err(|error| CliError::Shadow(format!("{error:?}")))?,
             );
             self.record_market_cycles(&cycles);
+        }
+        if !self.feed_silence.accept_bbo(&envelope, now) {
+            return Ok(cycles);
         }
         self.feed_silence.heard_envelope(
             &self.runner.engine.market_data,
@@ -1754,7 +1759,7 @@ fn feed_cross_changes(
 }
 
 /// Log each strategy mode change since the last call, with why it changed: to
-/// stdout and the strategy log, as an error when it stops the strategy.
+/// stdout and the strategy log, as an error for an unexpected stop.
 /// Returns whether there was one, so the caller can republish status.
 fn log_mode_changes(
     engine: &mut StrategyEngine,
@@ -1766,7 +1771,9 @@ fn log_mode_changes(
     for change in &changes {
         let message = change.message();
         println!("{prefix} {message}");
-        if change.to == StrategyMode::Stopped {
+        if change.to == StrategyMode::Stopped
+            && !monte_core::strategy_telemetry::expected_stop_reason(&change.reason)
+        {
             strategy_log.error(now, message);
         } else {
             strategy_log.info(now, message);
@@ -1933,10 +1940,27 @@ fn shadow_subjects(
             ));
         };
         let instrument = InstrumentId::from(instrument);
-        // Only an on-chain venue's recorder publishes proposed blocks.
-        let channel = match SourceExchange::from_instrument(&instrument).is_onchain() {
-            true => config.onchain_blocks.channel(),
-            false => DEFAULT_CHANNEL,
+        let channel = match SourceExchange::from_instrument(&instrument) {
+            _ if config.strategy.native_bbo_feeds.contains(&instrument) => "bbo",
+            SourceExchange::Aster if config.strategy.signals.iter().any(|signal| {
+                if signal.signal_type.as_deref() == Some("GuardedReference")
+                    && signal.params.get("instrument").and_then(Value::as_str) == Some(instrument.as_str())
+                { return true; }
+                if signal.signal_type.as_deref() == Some("Midpoint")
+                    && signal.params.get("instrument").and_then(Value::as_str) == Some(instrument.as_str())
+                    && signal.params.get("exclude_own_orders").and_then(Value::as_bool) == Some(true)
+                {
+                    return true;
+                }
+                signal.signal_type.as_deref() == Some("Microprice")
+                    && signal.params.get("instrument").and_then(Value::as_str) == Some(instrument.as_str())
+                    && signal.params.get("exclude_own_orders").and_then(Value::as_bool) == Some(true)
+                    && config.strategy.actors.iter().any(|actor| {
+                        actor.instrument() == &instrument && Some(actor.valuation()) == signal.id.as_ref()
+                    })
+            }) => monte_market_data::live_consume::ASTER_BBO_DEPTH,
+            venue if venue.is_onchain() => config.onchain_blocks.channel(),
+            _ => DEFAULT_CHANNEL,
         };
         subjects.push(market_data_subject_for_instrument(&instrument, channel));
     }
@@ -1965,6 +1989,32 @@ fn check_configured_subjects(
             continue;
         };
         let instrument = InstrumentId::from(instrument);
+        // An explicit subscription must not bypass the configured feed source.
+        if instrument.as_str().starts_with("BINANCE.") && instrument.as_str().ends_with("USDTP") {
+            let bbo = market_data_subject_for_instrument(&instrument, "bbo");
+            let matches = configured_subjects
+                .iter()
+                .filter(|p| subject_matches(p, &bbo))
+                .count();
+            if config.strategy.native_bbo_feeds.contains(&instrument) {
+                let depth = market_data_subject_for_instrument(&instrument, DEFAULT_CHANNEL);
+                if matches != 1
+                    || configured_subjects
+                        .iter()
+                        .any(|p| subject_matches(p, &depth))
+                {
+                    return Err(CliError::Shadow(format!(
+                        "--subject must select only {bbo} for {instrument}"
+                    )));
+                }
+                continue;
+            }
+            if matches != 0 {
+                return Err(CliError::Shadow(format!(
+                    "--subject includes unconfigured {bbo}"
+                )));
+            }
+        }
         let mut subjects = Vec::new();
         let mut patterns = Vec::new();
         for channel in live_channels(&instrument) {
@@ -2717,6 +2767,234 @@ mod tests {
         assert_eq!(
             changes[0].message(),
             "strategy mode Stopped -> Normal: set by control command"
+        );
+    }
+
+    #[test]
+    fn live_quote_controls_validate_together_and_refresh_strategy_status() {
+        let config = RuntimeConfig::from_json(runtime_config_json()).unwrap();
+        let sink = open_post_trade_sink(&config, &test_output()).unwrap();
+        let mut runtime = ShadowRuntime::from_config(&config, sink, 0).unwrap();
+        let comms = strategy_control::StrategyComms::offline("Strategy:test");
+        let command = |actor_id: &str, order_notional_limit| {
+            serde_json::from_value(serde_json::json!({
+                "command": "set_quoter_controls",
+                "actor_id": actor_id,
+                "half_spread_bps": 12.0,
+                "order_notional_limit": order_notional_limit,
+                "max_position_notional": 0.15,
+            }))
+            .unwrap()
+        };
+        assert!(
+            runtime
+                .apply_control_command(command("Quoter:q", 0.0), &comms, 1)
+                .is_err()
+        );
+        assert!(
+            runtime
+                .apply_control_command(command("Quoter:unknown", 100.0), &comms, 2)
+                .is_err()
+        );
+        let strategy = &runtime.runner.engine.strategy;
+        let controls = strategy.quoter_controls(&strategy.actors()[0]).unwrap();
+        assert_eq!(controls.half_spread_bps, 2.0);
+        assert_eq!(controls.order_notional_limit, None);
+        let mut tuning = controls.tuning.unwrap();
+        tuning.iterations_max = None;
+
+        let (response, _) = runtime
+            .apply_control_command(command("Quoter:q", 100.0), &comms, 3)
+            .unwrap();
+        assert!(response.accepted);
+        let status = serde_json::to_value(response.status.unwrap()).unwrap();
+        assert_eq!(
+            status["actors"][0]["quote_controls"],
+            serde_json::json!({
+                "half_spread_bps": 12.0,
+                "fair_mid_offset_bps": 0.0,
+                "order_notional_limit": 100.0,
+                "max_position_notional": 0.15,
+                "tuning": tuning,
+                "supports_notional_settings": true,
+            })
+        );
+    }
+
+    #[test]
+    fn live_quote_tuning_is_atomic_and_published_without_installing_notional_caps() {
+        let config = RuntimeConfig::from_json(runtime_config_json()).unwrap();
+        let sink = open_post_trade_sink(&config, &test_output()).unwrap();
+        let mut runtime = ShadowRuntime::from_config(&config, sink, 0).unwrap();
+        let comms = strategy_control::StrategyComms::offline("Strategy:test");
+        let strategy = &runtime.runner.engine.strategy;
+        let old = strategy.quoter_controls(&strategy.actors()[0]).unwrap();
+        let mut tuning = old.tuning.unwrap();
+        let command = |tuning| {
+            serde_json::from_value(serde_json::json!({
+                "command": "set_quoter_tuning", "actor_id": "Quoter:q", "tuning": tuning,
+            }))
+            .unwrap()
+        };
+        tuning.quantity *= 2.0;
+        tuning.prop_skew_entry = -1.0;
+        assert!(
+            runtime
+                .apply_control_command(command(tuning), &comms, 1)
+                .is_err()
+        );
+        let strategy = &runtime.runner.engine.strategy;
+        assert_eq!(strategy.quoter_controls(&strategy.actors()[0]), Some(old));
+
+        tuning.prop_skew_entry = 0.4;
+        tuning.prop_skew_exit = 0.3;
+        tuning.prop_maintain = 0.2;
+        tuning.prop_improve = 0.1;
+        tuning.prop_skew_entry_widen = 0.15;
+        tuning.iterations_max = Some(tuning.iterations_max.unwrap() + 1.0);
+        let (response, _) = runtime
+            .apply_control_command(command(tuning), &comms, 2)
+            .unwrap();
+        let status = serde_json::to_value(response.status.unwrap()).unwrap();
+        let published: monte_core::strategy_telemetry::QuoterControlsSnapshot =
+            serde_json::from_value(status["actors"][0]["quote_controls"].clone()).unwrap();
+        assert_eq!(published.tuning, Some(tuning));
+        assert_eq!(published.max_position_notional, None);
+        assert_eq!(published.order_notional_limit, None);
+        assert_eq!(
+            runtime.runner.engine.strategy.actors()[0].order_quantity,
+            tuning.quantity
+        );
+    }
+
+    #[test]
+    fn live_quote_settings_apply_caps_and_notional_tuning_together() {
+        let config = RuntimeConfig::from_json(runtime_config_json()).unwrap();
+        let sink = open_post_trade_sink(&config, &test_output()).unwrap();
+        let mut runtime = ShadowRuntime::from_config(&config, sink, 0).unwrap();
+        let comms = strategy_control::StrategyComms::offline("Strategy:test");
+        let strategy = &runtime.runner.engine.strategy;
+        let old = strategy.quoter_controls(&strategy.actors()[0]).unwrap();
+        let mut settings = serde_json::json!({
+            "half_spread_bps": 5.0,
+            "fair_mid_offset_bps": 1.0,
+            "order_notional_limit": 100.0,
+            "max_position_notional": 1000.0,
+            "tuning": {
+                "reprice_outward_bps": 1.5,
+                "reprice_inward_bps": 1.0,
+                "local": {
+                    "full_skew_notional": 0.0,
+                    "entry_skew_bps": 2.5,
+                    "exit_skew_bps": 2.0,
+                    "extra_entry_widen_bps": 1.0
+                }
+            }
+        });
+        let command = |settings: &serde_json::Value| {
+            serde_json::from_value(serde_json::json!({
+                "command": "set_quoter_settings", "actor_id": "Quoter:q", "settings": settings
+            }))
+            .unwrap()
+        };
+        assert!(
+            runtime
+                .apply_control_command(command(&settings), &comms, 1)
+                .is_err()
+        );
+        let strategy = &runtime.runner.engine.strategy;
+        assert_eq!(strategy.quoter_controls(&strategy.actors()[0]), Some(old));
+
+        settings["tuning"]["local"]["full_skew_notional"] = serde_json::json!(200.0);
+        let (response, _) = runtime
+            .apply_control_command(command(&settings), &comms, 2)
+            .unwrap();
+        assert!(response.accepted);
+        let status = serde_json::to_value(response.status.unwrap()).unwrap();
+        let controls = &status["actors"][0]["quote_controls"];
+        assert_eq!(
+            controls["order_notional_limit"],
+            settings["order_notional_limit"]
+        );
+        assert_eq!(
+            controls["max_position_notional"],
+            settings["max_position_notional"]
+        );
+        assert_eq!(controls["half_spread_bps"], settings["half_spread_bps"]);
+        assert_eq!(
+            controls["fair_mid_offset_bps"],
+            settings["fair_mid_offset_bps"]
+        );
+        assert_eq!(controls["notional_tuning"], settings["tuning"]);
+        assert!(controls.get("tuning").is_none());
+    }
+
+    #[test]
+    fn live_strategy_mode_controls_start_reduce_and_stop_with_a_position() {
+        use monte_engine::MarketDataUpdate;
+        let config = RuntimeConfig::from_json(runtime_config_json()).unwrap();
+        let sink = open_post_trade_sink(&config, &test_output()).unwrap();
+        let mut runtime = ShadowRuntime::from_config(&config, sink, 0).unwrap();
+        let comms = strategy_control::StrategyComms::offline("Strategy:test");
+        let instrument = InstrumentId::from("KURU2.XAUT0USDC");
+        runtime.apply_initial_mode(Some(StrategyMode::Stopped));
+        runtime.runner.engine.strategy.apply_fill(
+            &instrument,
+            monte_strategy::Fill::new(monte_core::Side::Buy, 2400.5, 0.1, 0.0),
+        );
+        for feed in ["OKX.XAUUSDTP", "BINANCE.XAUTUSDTP", instrument.as_str()] {
+            let now = now_timestamp_ns();
+            runtime
+                .on_market_data_packet(
+                    MarketDataPacket::single(MarketDataUpdate::book_snapshot(
+                        monte_engine::BookSnapshot::new(
+                            now,
+                            feed,
+                            vec![monte_feed::FeedBookLevel::aggregate(2400.0, 1.0)],
+                            vec![monte_feed::FeedBookLevel::aggregate(2401.0, 1.0)],
+                        ),
+                    )),
+                    now,
+                    ActionLifecycleTimestamps::default(),
+                    None,
+                )
+                .unwrap();
+        }
+        let change_mode = |runtime: &mut ShadowRuntime, mode: &str| {
+            let (response, cycle) = runtime
+                .apply_control_command(
+                    strategy_control::StrategyControlCommand::SetMode {
+                        mode: mode.to_owned(),
+                    },
+                    &comms,
+                    now_timestamp_ns(),
+                )
+                .unwrap();
+            assert_eq!(response.status.unwrap().mode, mode);
+            runtime.poll_venue().unwrap();
+            cycle
+        };
+        let started = change_mode(&mut runtime, "Normal");
+        assert_eq!(submits(&[started]), 2);
+
+        let reducing = change_mode(&mut runtime, "ReducePosition");
+        assert_eq!(reducing.order_requests.len(), 1);
+        assert!(matches!(
+            reducing.order_requests[0],
+            OrderRequest::Cancel(_)
+        ));
+
+        let stopped = change_mode(&mut runtime, "Stopped");
+        assert_eq!(stopped.order_requests.len(), 1);
+        assert!(matches!(stopped.order_requests[0], OrderRequest::Cancel(_)));
+        assert!(!runtime.runner.engine.order_manager.has_open_orders());
+        assert_eq!(
+            runtime
+                .runner
+                .engine
+                .strategy
+                .position_for_instrument(&instrument),
+            0.1
         );
     }
 
@@ -3552,6 +3830,55 @@ mod tests {
     }
 
     #[test]
+    fn aster_microprice_uses_one_combined_feed_in_live_and_shadow() {
+        use serde_json::json;
+        let mut config = RuntimeConfig::from_json(runtime_config_json()).unwrap();
+        let instrument = InstrumentId::from("ASTER.TESTUSDTP");
+        config.strategy.feeds[0].params.insert("instrument".into(), json!(instrument.as_str()));
+        let actor = &mut config.strategy.actors[0];
+        let monte_config::ActorConfig::Quoter(quoter) = actor else { unreachable!() };
+        quoter.instrument = instrument;
+        config.strategy.signals[0] = serde_json::from_value(json!({
+            "id":"Midpoint:fair", "type":"Microprice", "instrument":"ASTER.TESTUSDTP",
+            "exclude_own_orders": true
+        })).unwrap();
+        let subjects = shadow_subjects(&config, &[]).unwrap();
+        assert!(subjects.contains(&"md.aster.testusdtp.bbo_depth".to_string()));
+        assert_eq!(subjects.len(), 3);
+        assert!(shadow_subjects(&config, &subjects).is_ok());
+        assert!(shadow_subjects(&config, &["md.*.*.default".to_string()]).is_ok());
+        assert!(shadow_subjects(&config, &["md.*.*.*".to_string()]).is_err());
+
+        config.strategy.signals[0] = serde_json::from_value(json!({
+            "id":"Midpoint:external", "type":"Midpoint", "instrument":"ASTER.TESTUSDTP",
+            "exclude_own_orders": true
+        })).unwrap();
+        config.strategy.native_bbo_feeds.insert(InstrumentId::from("BINANCE.XAUTUSDTP"));
+        let subjects = shadow_subjects(&config, &[]).unwrap();
+        assert!(subjects.contains(&"md.aster.testusdtp.bbo_depth".to_string()));
+        assert!(subjects.contains(&"md.binance.xautusdtp.bbo".to_string()));
+        assert_eq!(subjects.len(), 3);
+        assert!(shadow_subjects(&config, &subjects).is_ok());
+    }
+
+    #[test]
+    fn native_bbo_selects_exactly_one_channel() {
+        let mut config = RuntimeConfig::from_json(runtime_config_json()).unwrap();
+        config.strategy.native_bbo_feeds.insert(InstrumentId::from("BINANCE.XAUTUSDTP"));
+        assert!(config.strategy.validate().is_ok());
+        let mut invalid = config.clone();
+        invalid.strategy.native_bbo_feeds.insert(InstrumentId::from("BINANCE.MISSINGUSDTP"));
+        assert!(invalid.strategy.validate().is_err());
+        let subjects = shadow_subjects(&config, &[]).unwrap();
+        assert_eq!(subjects[0], "md.binance.xautusdtp.bbo");
+        assert!(shadow_subjects(&config, &subjects).is_ok());
+        assert!(shadow_subjects(&config, &["md.*.*.default".into()]).is_err());
+        let mut both = subjects;
+        both.push("md.binance.*.default".into());
+        assert!(shadow_subjects(&config, &both).is_err());
+    }
+
+    #[test]
     fn configured_subjects_must_give_each_feed_one_channel() {
         let config = RuntimeConfig::from_json(runtime_config_json()).unwrap();
         let subjects = |subjects: &[&str]| {
@@ -3559,8 +3886,12 @@ mod tests {
             shadow_subjects(&config, &subjects).map_err(|error| error.to_string())
         };
 
-        // Off-chain venues publish only `default`, so a wildcard is fine.
-        let allowed = ["md.kuru2.xaut0usdc.proposed", "md.binance.*.*", "md.okx.>"];
+        // Binance also publishes native BBO, so select the depth channel explicitly.
+        let allowed = [
+            "md.kuru2.xaut0usdc.proposed",
+            "md.binance.*.default",
+            "md.okx.>",
+        ];
         assert_eq!(subjects(&allowed).unwrap(), allowed);
         assert!(subjects(&["md.*.*.default"]).is_ok());
 
@@ -3600,8 +3931,8 @@ mod tests {
                 &[
                     "md.kuru2.*.proposed",
                     "md.okx.*.*",
-                    "md.binance.*.*",
-                    "md.binance.*.*",
+                    "md.binance.*.default",
+                    "md.binance.*.default",
                 ],
                 "BINANCE.XAUTUSDTP",
                 "md.binance.xautusdtp.default",
@@ -4584,14 +4915,10 @@ mod tests {
         }
         assert!(policy.take_shutdown_reason().is_none());
         assert!(policy.stop_reason().is_none());
-        assert_eq!(policy.counts.get(&InternalOrderId::from("old")), Some(&1));
-        policy.record_applied_order_event(&cancel_rejected("old"));
-        policy.record_applied_order_event(&cancel_rejected("old"));
+        assert_eq!(policy.failed_orders, ["old".into()].into());
+        policy.record_applied_order_event(&cancel_rejected("other"));
+        policy.record_applied_order_event(&cancel_rejected("third"));
         assert!(policy.take_shutdown_reason().is_some());
-        for _ in 0..3 {
-            policy.record_applied_order_event(&cancel_rejected("old"));
-        }
-        assert!(policy.stop_reason().is_some());
     }
 
     /// The strategy's rate-limit backoff delays a venue's cancels and stops
@@ -4610,7 +4937,7 @@ mod tests {
         }
         assert!(policy.take_shutdown_reason().is_none());
         assert!(policy.stop_reason().is_none());
-        assert!(policy.counts.is_empty());
+        assert!(policy.failed_orders.is_empty());
     }
 
     #[test]
@@ -4625,7 +4952,7 @@ mod tests {
         policy.record_applied_order_event(&already_filled("picked"));
         policy.record_applied_order_event(&already_filled("missed"));
         let start = Instant::now();
-        assert!(policy.counts.is_empty());
+        assert!(policy.failed_orders.is_empty());
 
         // A picked-off order whose fill arrives 16 s late, as KURU2's did,
         // leaves PendingFill and is forgotten.
@@ -4645,31 +4972,56 @@ mod tests {
     }
 
     #[test]
-    fn cancel_reject_policy_escalates_only_applied_rejects() {
+    fn repeated_not_live_cancel_rejects_for_one_order_do_not_stop_the_strategy() {
         let mut policy = CancelRejectPolicy::default();
-        policy.record_cycles(&[order_event_cycle(None)]);
+        for timestamp in [0, 1, 2, 3, 4, 5] {
+            policy.record_applied_order_event(&OrderEvent::CancelRejected {
+                timestamp,
+                internal_order_id: "same-order".into(),
+                reason: RejectReason::OrderNotLive("unknown order".into()),
+                transaction_hash: None,
+            });
+        }
+        assert_eq!(policy.failed_orders.len(), 1);
+        assert!(policy.take_shutdown_reason().is_none());
+        assert!(policy.stop_reason().is_none());
+    }
+
+    #[test]
+    fn cancel_reject_policy_escalates_only_applied_rejects_for_open_orders() {
+        let mut policy = CancelRejectPolicy::default();
+        let mut unapplied = order_event_cycle(None);
+        unapplied.response_order_event = Some(cancel_rejected("not-applied"));
+        let rejected = |id: &str| order_event_cycle(Some(cancel_rejected(id)));
+        policy.record_cycles(
+            &[
+                unapplied,
+                rejected("client-1"),
+                rejected("client-2"),
+                rejected("closed"),
+            ],
+            |id| id.as_str() != "closed",
+        );
         assert!(policy.take_shutdown_reason().is_none());
 
-        policy.record_cycles(&[order_event_cycle(Some(cancel_rejected("client-1")))]);
-        policy.record_cycles(&[order_event_cycle(Some(cancel_rejected("client-1")))]);
-        assert!(policy.take_shutdown_reason().is_none());
-
-        policy.record_cycles(&[order_event_cycle(Some(cancel_rejected("client-1")))]);
+        policy.record_cycles(&[rejected("client-3")], |_| true);
         assert_eq!(
             policy.take_shutdown_reason(),
-            Some("cancel_rejected_threshold internal_order_id=client-1 rejects=3".to_owned())
+            Some("cancel_rejected_threshold orders=3".to_owned())
         );
         assert!(policy.stop_reason().is_none());
 
-        policy.record_cycles(&[
-            order_event_cycle(Some(cancel_rejected("client-1"))),
-            order_event_cycle(Some(cancel_rejected("client-1"))),
-            order_event_cycle(Some(cancel_rejected("client-1"))),
-        ]);
+        policy.record_cycles(
+            &[rejected("client-4"), rejected("client-5"), rejected("client-6")],
+            |_| true,
+        );
         assert_eq!(
             policy.stop_reason(),
-            Some("cancel_rejected_limit internal_order_id=client-1 rejects=6".to_owned())
+            Some("cancel_rejected_limit orders=6".to_owned())
         );
+        policy.record_cycles(&[rejected("client-1")], |id| id.as_str() == "client-1");
+        assert!(policy.take_shutdown_reason().is_none());
+        assert!(policy.stop_reason().is_none());
     }
 
     #[test]

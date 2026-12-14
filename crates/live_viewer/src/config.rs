@@ -1,5 +1,8 @@
-use monte_market_data::nats_auth::redact_nats_url;
+use crate::layout::LayoutStore;
+use crate::trade_access::TradeAccess;
 use anyhow::{Context, Result, anyhow, bail};
+use monte_market_data::nats_auth::redact_nats_url;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::net::{SocketAddr, ToSocketAddrs};
 
@@ -36,6 +39,9 @@ pub(crate) struct ViewerConfig {
     /// Optional default query string to redirect bare `/` requests to (for
     /// example, to pre-open specific ladders and charts in a local sandbox).
     pub(crate) default_query: Option<String>,
+    pub(crate) layouts: Option<LayoutStore>,
+    pub(crate) trade_access: Option<TradeAccess>,
+    pub(crate) restart_units: BTreeMap<String, String>,
     pub(crate) show_help: bool,
 }
 
@@ -55,6 +61,9 @@ impl std::fmt::Debug for ViewerConfig {
             .field("control_token", &self.control_token.as_ref().map(|_| "***"))
             .field("embed_control_token", &self.embed_control_token)
             .field("default_query", &self.default_query)
+            .field("layouts_enabled", &self.layouts.is_some())
+            .field("trade_access_enabled", &self.trade_access.is_some())
+            .field("restart_units", &self.restart_units.len())
             .field("show_help", &self.show_help)
             .finish()
     }
@@ -111,6 +120,23 @@ impl ViewerConfig {
                 .map(|value| parse_default_query(&value))
                 .transpose()?
                 .flatten(),
+            layouts: lookup("LIVE_VIEWER_LAYOUT_DIR")
+                .map(|directory| {
+                    let token = lookup("LIVE_VIEWER_LAYOUT_PROXY_TOKEN").context(
+                        "LIVE_VIEWER_LAYOUT_DIR requires LIVE_VIEWER_LAYOUT_PROXY_TOKEN",
+                    )?;
+                    Ok::<_, anyhow::Error>(LayoutStore::new(
+                        directory.into(),
+                        parse_control_token(&token)?,
+                    ))
+                })
+                .transpose()?,
+            trade_access: lookup("LIVE_VIEWER_TRADE_ACCOUNT").map(TradeAccess::new).transpose()?,
+            restart_units: lookup("LIVE_VIEWER_RESTART_UNITS")
+                .as_deref()
+                .map(parse_restart_units)
+                .transpose()?
+                .unwrap_or_default(),
             show_help: false,
         };
         config.set_nats_url(&config.nats_label.clone())?;
@@ -173,7 +199,11 @@ impl ViewerConfig {
             if config.subjects.is_empty() {
                 bail!("at least one --subject is required");
             }
-            if !config.read_only && config.control_token.is_none() {
+            if config.trade_access.is_some() {
+                if config.layouts.is_none() || !is_loopback_bind(&config.bind_addr)? {
+                    bail!("LIVE_VIEWER_TRADE_ACCOUNT requires a loopback bind and authenticated layout proxy");
+                }
+            } else if !config.read_only && config.control_token.is_none() {
                 if !is_loopback_bind(&config.bind_addr)? {
                     bail!(
                         "refusing to bind {} without --read-only (LIVE_VIEWER_READ_ONLY) or --control-token (LIVE_VIEWER_CONTROL_TOKEN)",
@@ -185,6 +215,45 @@ impl ViewerConfig {
             }
         }
         Ok(config)
+    }
+}
+
+fn parse_restart_units(value: &str) -> Result<BTreeMap<String, String>> {
+    let units: BTreeMap<String, String> = serde_json::from_str(value)
+        .context("LIVE_VIEWER_RESTART_UNITS must map strategy IDs to systemd units")?;
+    let mut seen_units = BTreeSet::new();
+    for (strategy_id, unit) in &units {
+        if strategy_id.is_empty()
+            || !strategy_id.bytes().all(|c| c.is_ascii_alphanumeric() || b":._-".contains(&c))
+        {
+            bail!("LIVE_VIEWER_RESTART_UNITS contains an invalid strategy ID");
+        }
+        let name = unit
+            .strip_prefix("monte-strategy-")
+            .or_else(|| unit.strip_prefix("monte-aster-"))
+            .and_then(|name| name.strip_suffix(".service"))
+            .filter(|name| !name.is_empty())
+            .filter(|name| name.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)));
+        if name.is_none() || !seen_units.insert(unit) {
+            bail!("LIVE_VIEWER_RESTART_UNITS requires a distinct Monte strategy service per strategy");
+        }
+    }
+    Ok(units)
+}
+
+#[cfg(test)]
+#[test]
+fn restart_targets_must_be_distinct_literal_strategy_units() {
+    let units = parse_restart_units(r#"{"Strategy:example":"monte-strategy-example.service"}"#).unwrap();
+    assert_eq!(units["Strategy:example"], "monte-strategy-example.service");
+    assert!(parse_restart_units(r#"{"Strategy:example":"monte-aster-example.service"}"#).is_ok());
+    for invalid in [
+        r#"{"Strategy:<x>":"monte-strategy-example.service"}"#,
+        r#"{"Strategy:example":"monte-strategy-*.service"}"#,
+        r#"{"Strategy:example":"monte-live-viewer.service"}"#,
+        r#"{"Strategy:a":"monte-strategy-a.service","Strategy:b":"monte-strategy-a.service"}"#,
+    ] {
+        assert!(parse_restart_units(invalid).is_err(), "{invalid}");
     }
 }
 
