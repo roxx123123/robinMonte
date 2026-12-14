@@ -74,6 +74,15 @@
 - When adding a new trading (order-entry) venue, read and follow
   `docs/checklists/new-trading-venue.md` before writing code.
 
+## Fill Analysis
+
+- Every fill analysis must include the [Execution & Markout Report](docs/core-workflow/execution-markout-report.md).
+  Show normal, amend in flight, cancel in flight and total rows, with fill
+  rates, order-generation edge, exchange-time estimates and live markouts
+  in bps and net amounts. Include per-instrument results and separate PnL.
+- Keep the table even for a single fill or incomplete data. Show unavailable
+  values as missing, explain coverage and flag uncertain request timing.
+
 ## Markouts
 
 - Markouts are a common way to compare and select strategies, configs, and

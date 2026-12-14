@@ -5,6 +5,10 @@ timestamp so you can debug strategy behavior, measure fill quality (edge and
 markouts), and diagnose tick-to-trade latency in both simulation and live
 trading.
 
+Include the [Execution & Markout Report](./execution-markout-report.md)
+in every fill analysis. It defines the fill-rate denominators, the two
+fill clocks and the comparison of normal and in-flight fills.
+
 Key rules:
 
 - **Three kinds of record:** actions (what the Strategy saw when it acted),
