@@ -197,20 +197,27 @@ impl Order {
         }
         let cumulative = number(&event.cumulative)?;
         self.acknowledge(event.order_id, Some(event.time_ms), output)?;
-        if event.execution == "AMENDMENT" && self.recovering {
-            if event.status != "NEW" || cumulative != self.filled {
-                return Err("Aster recovery amendment has unexplained execution".into());
-            }
-            // Neither pending child can be advertised as the current resting order.
-            return Ok(false);
-        }
         if event.execution == "AMENDMENT" {
-            let change = self.amend.take().ok_or("unexpected Aster amendment")?;
-            // Only the ordered stream can separate fills at the old and new price.
-            // A racing partial fill would leave less than the child requested.
-            if (self.cancel_requested && !self.emergency_cancel) || self.filled != 0.0 || cumulative != 0.0 || event.status != "NEW" {
-                return Err("Aster amendment raced a fill or cancel".into());
+            // A trade can arrive between dispatch and confirmation. Aster
+            // retains cumulative fills on the stable order ID across prices.
+            if (cumulative - self.filled).abs() > 1e-9 || cumulative < 0.0
+                || !(event.status == "NEW"
+                    || (event.status == "PARTIALLY_FILLED" && self.filled > 0.0))
+            {
+                return Err("Aster amendment has unexplained execution".into());
             }
+            if self.recovering {
+                // Neither pending child can be advertised as resting.
+                return Ok(false);
+            }
+            if self.cancel_requested && !self.emergency_cancel {
+                return Err("Aster amendment raced a cancel".into());
+            }
+            let target = if self.refused.is_some() { &self.next_amend } else { &self.amend };
+            if target.as_ref().is_none_or(|c| c.submit.quantity <= self.filled) {
+                return Err("Aster amendment has no confirmed remaining size".into());
+            }
+            let change = self.amend.take().ok_or("unexpected Aster amendment")?;
             let at = Stamp::from_ms(Some(event.time_ms), now_timestamp_ns());
             if let Some(reason) = self.refused.take() {
                 // Only the last target rested. Retire the original parent
@@ -222,7 +229,9 @@ impl Order {
                     at.timestamp(), VenueOrderId::from(self.venue_id.to_string()), None,
                 );
                 self.request = tail.submit;
-                self.waiting_for = None;
+                if !self.cancel_requested {
+                    self.waiting_for = None;
+                }
                 self.private_update_seen = true;
                 output.emit(at.event(accepted));
                 return Ok(false);

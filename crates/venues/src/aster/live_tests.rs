@@ -592,6 +592,17 @@ async fn direction_permutations() {
 // Each case has two PUT successes and two matching private AMENDMENTs.
 // 0,1 = REST replies for head,tail. 2,3 = WS updates for head,tail.
 fn run_cases(s: &mut Session) {
+    // Never infer a missing trade from an amend confirmation.
+    s.orders.get_mut("old-client").unwrap().amend = Some(amend());
+    let unreported = json!({"e":"ORDER_TRADE_UPDATE","o":{
+        "s":"TESTUSDT","c":"old-client","i":7,"S":"BUY","x":"AMENDMENT",
+        "X":"PARTIALLY_FILLED","z":"0.5","p":"98","q":"1","f":"GTX","T":1234
+    }});
+    assert_eq!(s.on_stream(&unreported.to_string()).unwrap_err(),
+        "Aster amendment has unexplained execution");
+    assert!(s.orders["old-client"].amend.is_some());
+    assert_eq!(s.position, -2.);
+
     for (status, filled, ok) in [
         ("NEW", "0", false),
         ("CANCELED", "0.5", false),
@@ -1017,6 +1028,120 @@ async fn check_emergency_fill(side: Side, case: &str) {
     } else {
         reply(delete, "400 Bad Request", json!({"code":-2011})).await;
     }
+    tokio::task::spawn_blocking(move || drop(venue))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn partial_fill_before_amend_keeps_only_the_unfilled_size() {
+    for side in [Side::Buy, Side::Sell] {
+        for status in ["PARTIALLY_FILLED", "NEW"] {
+            tokio::time::timeout(Duration::from_secs(4), partial_before_ack(side, status))
+                .await
+                .unwrap();
+        }
+    }
+}
+
+async fn partial_before_ack(side: Side, status: &str) {
+    use monte_actors::OrderIntent;
+    use monte_execution::{OrderManager, OrderRequest};
+    let mut manager = OrderManager::new("Strategy:test");
+    let actor_id = submit("old").actor_id;
+    let instrument = submit("old").instrument;
+    let new = if side == Side::Buy { 101.0 } else { 99.0 };
+    let intent = OrderIntent::SubmitLimit {
+        actor_id: actor_id.clone(),
+        instrument: instrument.clone(),
+        side,
+        price: 100.,
+        quantity: 58.,
+        post_only: true,
+    };
+    let OrderRequest::Submit(parent) = manager.apply_intents([intent], 1).unwrap().remove(0) else {
+        panic!()
+    };
+    let old = parent.internal_order_id.clone();
+    manager
+        .apply_order_event(OrderEvent::Accepted {
+            timestamp: 2,
+            internal_order_id: old.clone(),
+            venue_order_id: monte_core::VenueOrderId::from("7"),
+            transaction_hash: None,
+        })
+        .unwrap();
+    let intent = OrderIntent::AmendLimit {
+        actor_id,
+        instrument,
+        side,
+        price: new,
+        quantity: 59.,
+    };
+    let OrderRequest::Replace(change) = manager.apply_intents([intent], 3).unwrap().remove(0)
+    else {
+        panic!()
+    };
+    let child = change.submit.internal_order_id.clone();
+    let (http, socket, mut venue, start) = session_with_parent(parent, 0., false, "1", "1").await;
+    let mut ws = accept_async(socket.accept().await.unwrap().0)
+        .await
+        .unwrap();
+    venue.replace(change).unwrap();
+    start.send(()).unwrap();
+    let (put, line, _) = request(&http).await;
+    assert!(line.starts_with("PUT "));
+    let frame = |x, state, price: f64, qty, cumulative, last, id| {
+        Message::Text(
+            json!({
+                "e":"ORDER_TRADE_UPDATE","o":{
+                    "s":"TESTUSDT","c":"old-client","i":7,"S":side_name(side),"x":x,"X":state,
+                    "p":price.to_string(),"q":qty,"f":"GTX","z":cumulative,"T":1234,
+                    "t":id,"l":last,"L":price.to_string(),"m":true}
+            })
+            .to_string()
+            .into(),
+        )
+    };
+    let partial = frame("TRADE", "PARTIALLY_FILLED", 100., "58", "20", "20", 7);
+    ws.send(partial.clone()).await.unwrap();
+    ws.send(partial).await.unwrap();
+    ws.send(frame("AMENDMENT", status, new, "59", "20", "0", 0))
+        .await
+        .unwrap();
+    let mut fills = vec![];
+    let mut n = 0;
+    for expected in [3, 4] {
+        while n < expected {
+            for event in venue.poll() {
+                if let OrderEvent::Filled {
+                    internal_order_id,
+                    quantity,
+                    ..
+                } = &event
+                {
+                    fills.push((internal_order_id.clone(), *quantity));
+                }
+                manager.apply_order_event(event).unwrap();
+                n += 1;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        if expected == 3 {
+            assert_eq!(manager.orders()[&child].remaining_quantity, 39.);
+            ws.send(frame("TRADE", "FILLED", new, "59", "59", "39", 8))
+                .await
+                .unwrap();
+        }
+    }
+    assert_eq!(fills, vec![(old, 20.), (child, 39.)]);
+    assert!(!manager.has_open_orders());
+    reply(
+        put,
+        "200 OK",
+        json!({"symbol":"TESTUSDT","orderId":7,"clientOrderId":"old-client"}),
+    )
+    .await;
     tokio::task::spawn_blocking(move || drop(venue))
         .await
         .unwrap();

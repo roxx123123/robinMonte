@@ -503,6 +503,25 @@ impl OrderManager {
         };
 
         let changed = index_update.changed;
+        if changed && let OrderEvent::Filled { quantity, .. } = &event {
+            let parent = &self.orders[&internal_order_id];
+            if parent.instrument.as_str().starts_with("ASTER.") {
+                // Aster amends specify total size. Fills already booked on
+                // the parent reduce each pending target, without attributing
+                // the same trade or fee to the child a second time.
+                let mut next = parent.replaced_by.clone();
+                while let Some(id) = next {
+                    let Some(child) = self.orders.get_mut(&id) else { break };
+                    if !matches!(child.status,
+                        OrderStatus::PendingSubmit | OrderStatus::PendingSubmitAndCancel)
+                    {
+                        break;
+                    }
+                    child.remaining_quantity = (child.remaining_quantity - quantity).max(0.0);
+                    next = child.replaced_by.clone();
+                }
+            }
+        }
         self.apply_resting_index_update(index_update);
         Ok(changed.then_some(event))
     }
