@@ -6849,3 +6849,93 @@ fn aster_cancel_during_two_pending_amends_retires_the_chain_before_requoting() {
             matches!(request, OrderRequest::Submit(q) if q.side == Side::Sell)).count();
     assert_eq!(reentries,1);
 }
+#[test]
+fn aster_guard_reprices_after_ack_only_when_hold_expires() {
+    let inst = "ASTER.TESTUSDTP";
+    let config = quoter_on_with_reference_feed_config(
+        inst,
+        r#""price_change_mode": "amend", "post_only": true,"#,
+    );
+    let mut engine = StrategyEngine::from_config(
+        &config,
+        &RuntimeBuildOptions::new(0.01).with_cancel_identifier_for_instrument(
+            inst,
+            cancel_identifier_for_instrument(&InstrumentId::from(inst)),
+        ),
+        &SignalRegistry::with_builtins(),
+    )
+    .unwrap();
+    let settings=serde_json::from_str(r#"{
+"half_spread_bps":5,"fair_mid_offset_bps":0,"order_notional_limit":6,"max_position_notional":1000,
+"tuning":{"reprice_outward_bps":0,"reprice_inward_bps":1,"aster_guard":{"extra_ticks":1,"adverse_imbalance":0.6,"inward_hold_ms":100},
+"local":{"full_skew_notional":500,"entry_skew_bps":0,"exit_skew_bps":0,"extra_entry_widen_bps":0}}}"#).unwrap();
+    engine
+        .strategy
+        .set_quoter_settings(&"Quoter:runner".into(), settings)
+        .unwrap();
+    seed_feeds(&mut engine);
+    let book = |t, instrument: &str, bid, ask, qty| {
+        BookSnapshot::new(
+            t,
+            instrument,
+            vec![FeedBookLevel::aggregate(bid, qty)],
+            vec![FeedBookLevel::aggregate(ask, 1.)],
+        )
+    };
+    engine
+        .market_data
+        .on_book_snapshot(book(1, inst, 99., 101., 5.));
+    engine
+        .market_data
+        .on_book_snapshot(book(2, "REF.MONUSDC", 99., 101., 1.));
+    let first = engine.on_manual_control(3).unwrap();
+    assert_eq!(first.order_requests.len(), 2);
+    let events = first
+        .order_requests
+        .iter()
+        .enumerate()
+        .map(|(i, r)| OrderEvent::Accepted {
+            timestamp: 4,
+            internal_order_id: r.internal_order_id().clone(),
+            venue_order_id: VenueOrderId::from(format!("id-{i}")),
+            transaction_hash: None,
+        })
+        .collect();
+    engine.on_order_events(events).unwrap();
+    engine
+        .market_data
+        .on_book_snapshot(book(5, "REF.MONUSDC", 99.1, 101.1, 1.));
+    let cycle = engine.on_manual_control(6).unwrap();
+    let change = cycle
+        .order_requests
+        .iter()
+        .find_map(|r| match r {
+            OrderRequest::Replace(c) if c.submit.side == Side::Sell => Some(c),
+            _ => None,
+        })
+        .expect("outward ask");
+    assert_eq!(change.submit.price, 100.17);
+    let venue = engine.order_manager.orders()[&change.cancel.internal_order_id]
+        .venue_order_id
+        .clone()
+        .unwrap();
+    let ack = engine
+        .on_order_events(
+            change
+                .replacement()
+                .accepted(85_000_006, venue, None)
+                .into_iter()
+                .collect(),
+        )
+        .unwrap();
+    assert!(ack.iter().all(|cycle| cycle.order_requests.is_empty()));
+    assert!(
+        engine
+            .on_manual_control(100_000_005)
+            .unwrap()
+            .order_requests
+            .is_empty()
+    );
+    let released = engine.on_manual_control(100_000_006).unwrap();
+    assert!(released.order_requests.iter().any(|r|matches!(r,OrderRequest::Replace(c) if c.submit.side==Side::Sell && c.submit.price==100.16)));
+}

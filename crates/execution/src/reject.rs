@@ -58,6 +58,9 @@ pub enum RejectReason {
     /// The request was not sent, or not known to have run: a lost
     /// connection, a reconnect, an intent that expired unsent.
     NotSent(String),
+    /// Admission was deferred locally. No request reached the venue and the
+    /// shared budget or reconciliation guard still controls re-admission.
+    LocalDeferred(String),
 }
 
 /// How much of a reject the strategy tolerates.
@@ -88,6 +91,7 @@ impl RejectReason {
             | Self::OrderNotLive(_)
             | Self::ReplacedOrderGone
             | Self::BatchRolledBack
+            | Self::LocalDeferred(_)
             | Self::NoFreeSlot(_) => RejectKind::Expected,
             Self::Reverted(_) | Self::RateLimited(_) | Self::VenueError(_) => {
                 RejectKind::Unexpected
@@ -114,6 +118,7 @@ impl RejectReason {
             Self::RateLimited(_) => "rate_limited",
             Self::VenueError(_) => "venue_error",
             Self::NotSent(_) => "not_sent",
+            Self::LocalDeferred(_) => "local_deferred",
         }
     }
 
@@ -133,6 +138,7 @@ impl RejectReason {
             | Self::RateLimited(message)
             | Self::Reverted(message)
             | Self::VenueError(message)
+            | Self::LocalDeferred(message)
             | Self::NotSent(message) => message,
         }
     }
@@ -217,6 +223,7 @@ mod tests {
             (RejectReason::RateLimited(text()), RejectKind::Unexpected),
             (RejectReason::VenueError(text()), RejectKind::Unexpected),
             (RejectReason::NotSent(text()), RejectKind::UnknownOutcome),
+            (RejectReason::LocalDeferred(text()), RejectKind::Expected),
         ] {
             assert_eq!(reason.kind(), kind, "{reason:?}");
         }
@@ -241,6 +248,7 @@ mod tests {
             RejectReason::RateLimited(text()),
             RejectReason::VenueError(text()),
             RejectReason::NotSent(text()),
+            RejectReason::LocalDeferred(text()),
         ]
         .iter()
         .map(RejectReason::code)
@@ -262,6 +270,7 @@ mod tests {
                 "rate_limited",
                 "venue_error",
                 "not_sent",
+                "local_deferred",
             ]
         );
     }

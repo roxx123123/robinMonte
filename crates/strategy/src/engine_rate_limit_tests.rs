@@ -396,3 +396,33 @@ fn a_refusal_mutes_only_its_venue() {
         "{requests:?}"
     );
 }
+
+#[test]
+fn local_admission_never_consumes_venue_backoff_steps() {
+    let mut engine = engine();
+    engine.submit_reject_policy = Some(SubmitRejectPolicy::new(
+        crate::submit_reject_policy::SubmitRejectPolicyConfig::minimal_live(),
+        0.5,
+        BTreeMap::new(),
+    ));
+    let mut now = T0;
+    for wait_ms in [1000, 2000, 4000, 8000, 16000, 1000].into_iter().cycle().take(60) {
+        let orders = engine.apply_order_intents(vec![submit(Side::Buy, 99.0)], now).unwrap();
+        assert_eq!(orders.len(), 1);
+        engine.on_order_event(OrderEvent::Rejected {
+            timestamp: now,
+            internal_order_id: orders[0].internal_order_id().clone(),
+            reason: RejectReason::LocalDeferred("shared cooldown for 200ms".into()),
+            transaction_hash: None,
+        }).unwrap();
+        assert_ne!(engine.strategy.state.mode, StrategyMode::Stopped);
+        assert!(engine.rate_limit_backoff.next_deadline_ns().is_none());
+        let policy = engine.submit_reject_policy.as_mut().unwrap();
+        assert!(!policy.allows_intent(&submit(Side::Buy, 99.0), now + 199 * MS));
+        assert!(policy.allows_intent(&submit(Side::Sell, 101.0), now + MS));
+        assert!(policy.allows_intent(&submit(Side::Buy, 99.0), now + 200 * MS));
+        now += wait_ms * MS;
+    }
+    refuse_submit(&mut engine, Side::Sell, 101.0, now);
+    assert_eq!(engine.rate_limit_backoff.next_deadline_ns(), Some(now + SECOND));
+}

@@ -6,13 +6,34 @@ use std::io::{self, Read, Seek, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Copy, PartialEq)]
+#[path = "gate.rs"]
+mod gate;
+#[path = "risk.rs"]
+mod risk;
+pub(crate) use gate::{Admission, Gate};
+pub use risk::remember;
+pub(super) use risk::urgent;
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Traffic {
+    Urgent,
+    Cancel,
     Inward,
     Submit,
     Outward,
     Essential(u64),
     Cooldown(u64),
+}
+
+impl Traffic {
+    fn safety(self) -> bool {
+        self.cancel() || matches!(self, Self::Essential(_))
+    }
+    fn cancel(self) -> bool {
+        matches!(self, Self::Urgent | Self::Cancel)
+    }
+}
+pub fn preview(t: Traffic) -> io::Result<bool> {
+    Gate::host().preview(t)
 }
 
 fn path() -> PathBuf {
@@ -24,7 +45,7 @@ fn path() -> PathBuf {
 }
 
 pub fn reserve(traffic: Traffic) -> io::Result<bool> {
-    transact(&path(), traffic, now_timestamp_ns)
+    account(&path(), traffic, now_timestamp_ns, true)
 }
 
 // Keep the whole oldest second: each count is an upper bound on the
@@ -32,8 +53,15 @@ pub fn reserve(traffic: Traffic) -> io::Result<bool> {
 const HEADER: usize = 16;
 const SLOT: usize = 24;
 const LEN: usize = HEADER + SLOT * 61;
+// Append class counts without changing the existing v1 prefix.
+const EXT: usize = 61 * 8;
 
-fn transact(path: &Path, traffic: Traffic, clock: impl FnOnce() -> u64) -> io::Result<bool> {
+fn account(
+    path: &Path,
+    traffic: Traffic,
+    clock: impl FnOnce() -> u64,
+    commit: bool,
+) -> io::Result<bool> {
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -47,11 +75,17 @@ fn transact(path: &Path, traffic: Traffic, clock: impl FnOnce() -> u64) -> io::R
     if file.metadata()?.len() != 0 {
         file.read_exact(&mut data)?;
     }
+    let mut cancels = [0u8; EXT];
+    if file.metadata()?.len() > LEN as u64 {
+        file.read_exact(&mut cancels)?;
+    }
     let now = clock();
     let second = now / 1_000_000_000;
     let get = |i: usize| u64::from_le_bytes(data[i..i + 8].try_into().unwrap());
     let mut orders10 = 0;
     let mut orders60 = 0;
+    let cancel_count = |i: usize| u64::from_le_bytes(cancels[i * 8..i * 8 + 8].try_into().unwrap());
+    let mut deletes = 0;
     let mut weight = 0;
     for i in (HEADER..LEN).step_by(SLOT) {
         let age = second.saturating_sub(get(i));
@@ -61,6 +95,7 @@ fn transact(path: &Path, traffic: Traffic, clock: impl FnOnce() -> u64) -> io::R
         if age <= 60 {
             orders60 += get(i + 8);
             weight += get(i + 16);
+            deletes += cancel_count((i - HEADER) / SLOT);
         }
     }
     let i = HEADER + (second % 61) as usize * SLOT;
@@ -75,18 +110,35 @@ fn transact(path: &Path, traffic: Traffic, clock: impl FnOnce() -> u64) -> io::R
             data[..8].copy_from_slice(&deadline.to_le_bytes());
             (0, 0)
         }
-        Traffic::Essential(cost) => (0, cost),
+        Traffic::Cancel | Traffic::Urgent => {
+            // Keep 60 for reads even if the order budget is exhausted.
+            if weight >= 2400 || deletes + orders60 >= 2340 {
+                return Ok(false);
+            }
+            (0, 1)
+        }
+        Traffic::Essential(cost) => {
+            if weight.saturating_add(cost) > 2400
+                || weight.saturating_sub(deletes).saturating_add(cost) > 2220
+            {
+                return Ok(false);
+            }
+            (0, cost)
+        }
         _ => {
             let at = |pct: u64| {
                 orders10 * 100 >= 300 * pct
                     || orders60 * 100 >= 1200 * pct
                     || weight * 100 >= 2400 * pct
             };
+            // Reserve room for a burst of cancellations before quote traffic
+            // reaches its hard cap. A DELETE consumes weight but is not a PUT.
             let inward = traffic == Traffic::Inward;
+            let conserve = at(60) || orders60.saturating_add(deletes) >= 720;
             if now < get(0)
                 || at(90)
                 || (traffic != Traffic::Outward && at(80))
-                || (inward && at(70) && now.saturating_sub(get(8)) < 200_000_000)
+                || (inward && conserve && now.saturating_sub(get(8)) < 200_000_000)
             {
                 return Ok(false);
             }
@@ -96,11 +148,23 @@ fn transact(path: &Path, traffic: Traffic, clock: impl FnOnce() -> u64) -> io::R
             (1, 1)
         }
     };
+    let idx = (second % 61) as usize;
+    let old = if u64::from_le_bytes(data[i..i + 8].try_into().unwrap()) == second {
+        cancel_count(idx)
+    } else {
+        0
+    };
+    cancels[8 * idx..8 * idx + 8]
+        .copy_from_slice(&(old + u64::from(traffic.cancel())).to_le_bytes());
     data[i..i + 8].copy_from_slice(&second.to_le_bytes());
     data[i + 8..i + 16].copy_from_slice(&(orders + add).to_le_bytes());
     data[i + 16..i + 24].copy_from_slice(&(used + cost).to_le_bytes());
+    if !commit {
+        return Ok(true);
+    }
     file.rewind()?;
     file.write_all(&data)?;
+    file.write_all(&cancels)?;
     Ok(true)
 }
 
@@ -116,7 +180,7 @@ mod tests {
             std::process::id(),
             now_timestamp_ns()
         ));
-        let send = |t, ms: u64| transact(&p, t, || ms * 1_000_000).unwrap();
+        let send = |t, ms: u64| account(&p, t, || ms * 1_000_000, true).unwrap();
         std::thread::scope(|s| {
             let workers: Vec<_> = (0..5)
                 .map(|_| s.spawn(|| (0..60).filter(|_| send(Submit, 100000)).count()))
@@ -156,4 +220,46 @@ mod tests {
         assert!(send(Submit, 280000));
         std::fs::remove_file(p).unwrap();
     }
+}
+
+#[test]
+fn independent_reserves_and_no_double_charge() {
+    let p = std::env::temp_dir().join(format!(
+        "reserves-{}-{}",
+        std::process::id(),
+        now_timestamp_ns()
+    ));
+    let send = |t, commit| account(&p, t, || 100_000_000_000, commit).unwrap();
+    for _ in 0..240 {
+        assert!(send(Traffic::Submit, false));
+        assert!(send(Traffic::Submit, true));
+    }
+    assert!(!send(Traffic::Submit, false));
+    assert!(send(Traffic::Essential(1980), true));
+    assert!(!send(Traffic::Essential(1), true));
+    for _ in 0..180 {
+        assert!(send(Traffic::Urgent, true));
+    }
+    assert!(!send(Traffic::Cancel, true));
+    std::fs::remove_file(&p).unwrap();
+    for _ in 0..2340 {
+        assert!(send(Traffic::Cancel, true));
+    }
+    assert!(!send(Traffic::Urgent, true));
+    assert!(send(Traffic::Essential(60), true));
+    assert!(!send(Traffic::Essential(1), true));
+    std::fs::remove_file(p).unwrap();
+}
+
+#[test]
+fn combined_pressure_only_paces_inward() {
+    use Traffic::*;
+    let p = std::env::temp_dir().join(format!("combined-{}-{}", std::process::id(), now_timestamp_ns()));
+    let send = |t, ms: u64| account(&p, t, || ms * 1_000_000, true).unwrap();
+    for _ in 0..719 {assert!(send(Cancel,100000));}
+    assert!(send(Inward,100000));
+    assert!(!send(Inward,100001));
+    for t in [Outward, Urgent, Cancel, Essential(1)] {assert!(send(t,100001));}
+    assert!(send(Inward,100200));
+    std::fs::remove_file(p).unwrap();
 }

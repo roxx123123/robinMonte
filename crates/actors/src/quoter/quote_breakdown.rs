@@ -31,7 +31,7 @@ impl Quoter {
                 .exit_price_bound(ctx, side, grid, rounded_price)
                 .unwrap_or(rounded_price);
             // A single-level submit must match the price calculated for it.
-            if final_price != price {
+            if self.guarded_price(ctx, side, final_price) != price {
                 return None;
             }
             (final_price, final_price)
@@ -59,6 +59,7 @@ impl Quoter {
             price_grid_bps: bps(rounded_price - raw_price),
             post_only_bps: bps(post_only_price - rounded_price),
             ladder_bps: bps(ladder_price - post_only_price),
+            aster_guard_bps: bps(price - ladder_price),
         })
     }
 }

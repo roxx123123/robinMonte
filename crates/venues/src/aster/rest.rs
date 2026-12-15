@@ -1,3 +1,4 @@
+use super::budget::{Admission, Gate, Traffic};
 use crate::evm::abi::keccak_signature;
 use crate::evm::eip712::{Eip712Domain, struct_hash, typed_data_digest};
 use crate::evm::hex::{hex_data, parse_address};
@@ -11,6 +12,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[path = "rest_shared.rs"]
 mod shared;
+
+#[path = "audit.rs"]
+mod audit;
 
 static LAST_NONCE: AtomicU64 = AtomicU64::new(0);
 
@@ -109,6 +113,8 @@ pub(super) struct Rest {
     pub(super) http: Client,
     pub(super) signer: Signer,
     base: Url,
+    pub(super) gate: Option<Gate>,
+    account_tag: String,
 }
 
 impl Rest {
@@ -119,7 +125,17 @@ impl Rest {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|error| error.to_string())?;
-        Ok(Self { http, signer, base })
+        let gate = (signer.lane.is_some()
+            && base.as_str().trim_end_matches('/') == super::REST_URL)
+            .then(Gate::host);
+        let account_tag = hex_data(&keccak_signature(&signer.user)[..8]);
+        Ok(Self {
+            account_tag,
+            http,
+            signer,
+            base,
+            gate,
+        })
     }
 
     pub(super) async fn request<T: serde::de::DeserializeOwned>(
@@ -130,85 +146,151 @@ impl Rest {
         nonce: u64,
         timing: &mut ActionLifecycleTimestamps,
     ) -> Result<T, RestError> {
-        use super::budget::{Traffic, reserve};
-        let shared = self.signer.lane.is_some()
-            && self.base.as_str().trim_end_matches('/') == super::REST_URL;
-        if shared && !(path == "/fapi/v3/order" && matches!(method, Method::POST | Method::PUT)) {
-            // Never hold up a cancel or reconciliation on a budget failure.
-            let weight = match path {
-                "/fapi/v3/positionSide/dual" => 30,
-                "/fapi/v3/account" | "/fapi/v3/positionRisk" => 5,
-                _ => 1,
-            };
-            if let Err(e) = reserve(Traffic::Essential(weight)) {
-                eprintln!("Aster request accounting: {e}");
-            }
-        }
-        let mut url = self
-            .base
-            .join(path)
-            .map_err(|_| RestError::Local("invalid Aster endpoint".into()))?;
-        self.signer
-            .sign_query(&mut url, params, nonce)
-            .map_err(RestError::Local)?;
-        let request = if method == Method::GET {
-            self.http.request(method, url)
-        } else {
-            let body = url.query().expect("signed query is present").to_owned();
-            url.set_query(None);
-            self.http
-                .request(method, url)
-                .header("Content-Type", "application/x-www-form-urlencoded")
-                .body(body)
-        };
-        timing.send_start_ts = Some(now_timestamp_ns());
-        let response = request.send().await.map_err(|error| {
-            RestError::Uncertain(format!("Aster {path}: {}", error.without_url()))
-        });
-        timing.send_done_ts = Some(now_timestamp_ns());
-        let response = response?;
-        let status = response.status();
-        let retry_after = response
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse().ok())
-            .map(Duration::from_secs);
-        let value = response.json::<serde_json::Value>().await.map_err(|_| {
-            RestError::Uncertain(format!(
-                "Aster {path} returned invalid JSON (HTTP {status})"
-            ))
-        })?;
-        let code = value
-            .get("code")
-            .and_then(|code| code.as_i64().or_else(|| code.as_str()?.parse().ok()));
-        if shared && (matches!(status.as_u16(), 418 | 429) || matches!(code, Some(-1003 | -1015))) {
-            let seconds = retry_after.unwrap_or(Duration::from_secs(1)).as_secs().max(1);
-            let until = now_timestamp_ns().saturating_add(seconds.saturating_mul(1_000_000_000));
-            if let Err(e) = reserve(Traffic::Cooldown(until)) {
-                eprintln!("Aster shared cooldown: {e}");
-            }
-        }
-        if status.is_server_error()
-            || status.is_redirection()
-            || status == StatusCode::REQUEST_TIMEOUT
-            || matches!(code, Some(-1006 | -1007))
-        {
-            return Err(RestError::Uncertain(format!(
-                "Aster {path} HTTP {status}, code {code:?}"
-            )));
-        }
-        if !status.is_success() || code.is_some_and(|code| code < 0) {
-            return Err(RestError::Rejected {
-                status,
-                code,
-                message: rejection_message(&value),
-                retry_after,
+        self.scheduled(method, path, params, nonce, timing, (None, None))
+            .await
+    }
+
+    pub(super) async fn scheduled<T: serde::de::DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        params: &[(&str, &str)],
+        nonce: u64,
+        timing: &mut ActionLifecycleTimestamps,
+        (decision, priority): (Option<u64>, Option<Traffic>),
+    ) -> Result<T, RestError> {
+        use serde_json::json;
+        let mut audit = audit::Audit::new(&method, path, nonce, self.signer.lane);
+        audit.0["account_tag"] = json!(self.account_tag);
+        audit.0["shared"] = json!(self.gate.is_some());
+        let mut probe = false;
+        let result = async {
+            let traffic = priority.unwrap_or_else(|| match (path, method.as_str()) {
+                ("/fapi/v3/order", "DELETE") => Traffic::Urgent,
+                ("/fapi/v3/order", "POST") => Traffic::Submit,
+                ("/fapi/v3/order", "PUT") => Traffic::Inward,
+                ("/fapi/v3/positionSide/dual", _) => Traffic::Essential(30),
+                ("/fapi/v3/account" | "/fapi/v3/positionRisk", _) => Traffic::Essential(5),
+                _ => Traffic::Essential(1),
             });
+            audit.0["traffic"] = json!(format!("{traffic:?}"));
+            let mut url = self
+                .base
+                .join(path)
+                .map_err(|_| RestError::Local("invalid Aster endpoint".into()))?;
+            self.signer
+                .sign_query(&mut url, params, nonce)
+                .map_err(RestError::Local)?;
+            let request = if method == Method::GET {
+                self.http.request(method, url)
+            } else {
+                let body = url.query().expect("signed query is present").to_owned();
+                url.set_query(None);
+                self.http
+                    .request(method, url)
+                    .header("Content-Type", "application/x-www-form-urlencoded")
+                    .body(body)
+            };
+            if let Some(gate) = &self.gate {
+                match gate
+                    .dispatch(traffic, nonce)
+                    .map_err(|e| RestError::Local(format!("Aster gate: {e}")))?
+                {
+                    Admission::Wait(wait, reason) => {
+                        audit.0["reason"] = json!(reason);
+                        audit.0["wait_ms"] = json!(wait.as_millis());
+                        return Err(RestError::Cooldown(wait));
+                    }
+                    Admission::Probe => {
+                        probe = true;
+                        audit.0["probe"] = json!(true);
+                    }
+                    Admission::Send => {}
+                }
+            }
+            timing.send_start_ts = Some(now_timestamp_ns());
+            audit.0["send_ns"] = json!(timing.send_start_ts);
+            audit.0["decision_to_send_ns"] =
+                json!(decision.and_then(|t| timing.send_start_ts?.checked_sub(t)));
+            let response = request.send().await.map_err(|error| {
+                RestError::Uncertain(format!("Aster {path}: {}", error.without_url()))
+            });
+            timing.send_done_ts = Some(now_timestamp_ns());
+            let response = response?;
+            let status = response.status();
+            audit.headers(status, response.headers());
+            let retry_after = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(parse_retry);
+            let http_limit = matches!(status.as_u16(), 418 | 429);
+            if http_limit
+                && let Some(gate) = &self.gate
+                && let Err(e) = gate.limited(retry_after, status.as_u16() == 418, nonce)
+            {
+                eprintln!("Aster shared cooldown failed: {e}");
+            }
+            // Gateways can return an empty or HTML throttle response.
+            let value = match response.json::<serde_json::Value>().await {
+                Ok(value) => value,
+                Err(_) if matches!(status.as_u16(), 418 | 429) => serde_json::Value::Null,
+                Err(_) => {
+                    return Err(RestError::Uncertain(format!(
+                        "Aster {path} returned invalid JSON (HTTP {status})"
+                    )));
+                }
+            };
+            let code = value
+                .get("code")
+                .and_then(|code| code.as_i64().or_else(|| code.as_str()?.parse().ok()));
+            audit.0["code"] = json!(code);
+            let limited =
+                matches!(status.as_u16(), 418 | 429) || matches!(code, Some(-1003 | -1015));
+            if !http_limit
+                && limited
+                && let Some(gate) = &self.gate
+                && let Err(e) = gate.limited(retry_after, false, nonce)
+            {
+                eprintln!("Aster shared cooldown failed: {e}");
+            }
+            if status.is_server_error()
+                || status.is_redirection()
+                || status == StatusCode::REQUEST_TIMEOUT
+                || matches!(code, Some(-1006 | -1007))
+            {
+                return Err(RestError::Uncertain(format!(
+                    "Aster {path} HTTP {status}, code {code:?}"
+                )));
+            }
+            if !status.is_success() || code.is_some_and(|code| code < 0) {
+                return Err(RestError::Rejected {
+                    status,
+                    code,
+                    message: rejection_message(&value),
+                    retry_after,
+                });
+            }
+            serde_json::from_value(value).map_err(|_| {
+                RestError::Uncertain(format!("Aster {path} returned an unexpected response"))
+            })
         }
-        serde_json::from_value(value).map_err(|_| {
-            RestError::Uncertain(format!("Aster {path} returned an unexpected response"))
-        })
+        .await;
+        if probe
+            && result.is_ok()
+            && let Some(gate) = &self.gate
+            && let Err(e) = gate.success(nonce)
+        {
+            eprintln!("Aster probe confirmation failed: {e}");
+        }
+        audit.0["outcome"] = json!(match &result {
+            Ok(_) => "ok",
+            Err(RestError::Cooldown(_)) => "blocked",
+            Err(RestError::Rejected { .. }) => "rejected",
+            Err(RestError::Uncertain(_)) => "uncertain",
+            Err(RestError::Local(_)) => "local",
+        });
+        result
     }
 
     pub(super) async fn get<T: serde::de::DeserializeOwned>(
@@ -216,16 +298,33 @@ impl Rest {
         path: &str,
         params: &[(&str, &str)],
     ) -> Result<T, String> {
+        self.get_checked(path, params)
+            .await
+            .map_err(|error| format!("Aster {path}: {error}"))
+    }
+
+    pub(super) async fn get_checked<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        params: &[(&str, &str)],
+    ) -> Result<T, RestError> {
         self.request(
             Method::GET,
             path,
             params,
-            self.signer.next_nonce()?,
+            self.signer.next_nonce().map_err(RestError::Local)?,
             &mut ActionLifecycleTimestamps::default(),
         )
         .await
-        .map_err(|error| format!("Aster {path}: {error}"))
     }
+}
+
+fn parse_retry(value: &str) -> Option<Duration> {
+    if let Ok(n) = value.trim().parse::<u64>() {
+        return Some(Duration::from_secs(n));
+    }
+    let date = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+    (date.to_utc() - chrono::Utc::now()).to_std().ok()
 }
 
 fn rejection_message(value: &serde_json::Value) -> Option<String> {
@@ -248,13 +347,20 @@ fn rest_rejection_includes_only_bounded_venue_message() {
         message: rejection_message(&response),
         retry_after: None,
     };
-    assert_eq!(error.to_string(), "HTTP 400 Bad Request, code Some(-5018), msg: venue detail second line");
-    assert_eq!(rejection_message(&json!({"msg": "错".repeat(180)})).unwrap(), "错".repeat(170));
+    assert_eq!(
+        error.to_string(),
+        "HTTP 400 Bad Request, code Some(-5018), msg: venue detail second line"
+    );
+    assert_eq!(
+        rejection_message(&json!({"msg": "错".repeat(180)})).unwrap(),
+        "错".repeat(170)
+    );
     assert_eq!(rejection_message(&json!({"code": -5018})), None);
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub(super) enum RestError {
+    Cooldown(Duration),
     Local(String),
     Uncertain(String),
     Rejected {
@@ -265,11 +371,34 @@ pub(super) enum RestError {
     },
 }
 
+impl RestError {
+    pub(super) fn throttle(&self) -> Option<Duration> {
+        match self {
+            Self::Cooldown(delay) => Some(*delay),
+            Self::Rejected {
+                status,
+                code,
+                retry_after,
+                ..
+            } if matches!(status.as_u16(), 418 | 429) || matches!(code, Some(-1003 | -1015)) => {
+                Some(retry_after.unwrap_or_default().max(Duration::from_secs(1)))
+            }
+            _ => None,
+        }
+    }
+}
+
 impl std::fmt::Display for RestError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Cooldown(delay) => write!(f, "shared cooldown for {delay:?}"),
             Self::Local(error) | Self::Uncertain(error) => f.write_str(error),
-            Self::Rejected { status, code, message, .. } => {
+            Self::Rejected {
+                status,
+                code,
+                message,
+                ..
+            } => {
                 write!(f, "HTTP {status}, code {code:?}")?;
                 if let Some(message) = message {
                     write!(f, ", msg: {message}")?;
@@ -336,17 +465,27 @@ pub(super) async fn read_position(rest: &Rest, symbol: &str) -> Result<f64, Stri
     position_value(positions, symbol)
 }
 
-pub(super) async fn periodic_position(rest: &Rest, symbol: &str, since: u64) -> Result<f64, String> {
+pub(super) async fn periodic_position(
+    rest: &Rest,
+    symbol: &str,
+    since: u64,
+) -> Result<f64, RestError> {
     if let Some(rows) = shared::periodic::<Vec<Position>>(rest, "positionRisk", since).await?
-        && let Some(value) = account_position(rows, symbol)?
+        && let Some(value) = account_position(rows, symbol).map_err(RestError::Local)?
     {
         return Ok(value);
     }
-    read_position(rest, symbol).await
+    let rows = rest
+        .get_checked("/fapi/v3/positionRisk", &[("symbol", symbol)])
+        .await?;
+    position_value(rows, symbol).map_err(RestError::Local)
 }
 
 fn account_position(rows: Vec<Position>, symbol: &str) -> Result<Option<f64>, String> {
-    let rows: Vec<_> = rows.into_iter().filter(|row| row.symbol == symbol).collect();
+    let rows: Vec<_> = rows
+        .into_iter()
+        .filter(|row| row.symbol == symbol)
+        .collect();
     if rows.is_empty() {
         return Ok(None);
     }
@@ -400,7 +539,9 @@ pub(crate) fn read_balances(
     )?;
     runtime.block_on(async {
         let snapshot = if telemetry {
-            shared::periodic::<Account>(&rest, "account", 0).await?
+            shared::periodic::<Account>(&rest, "account", 0)
+                .await
+                .map_err(|e| e.to_string())?
         } else {
             None
         };
@@ -452,7 +593,10 @@ mod tests {
         };
         let selected = || row("TESTUSDT", "BOTH", "-2");
         let other = || row("OTHERUSDT", "BOTH", "100");
-        assert_eq!(account_position(vec![other(), selected()], "TESTUSDT"), Ok(Some(-2.0)));
+        assert_eq!(
+            account_position(vec![other(), selected()], "TESTUSDT"),
+            Ok(Some(-2.0))
+        );
         assert_eq!(account_position(vec![other()], "TESTUSDT"), Ok(None));
         assert!(account_position(vec![selected(), selected()], "TESTUSDT").is_err());
         assert!(account_position(vec![row("TESTUSDT", "LONG", "1")], "TESTUSDT").is_err());

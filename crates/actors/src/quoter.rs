@@ -1,3 +1,4 @@
+mod guard;
 mod levels;
 mod quote_breakdown;
 mod reprice;
@@ -39,6 +40,8 @@ pub struct Quoter {
     level_spacing: Option<f64>,
     controls: Option<QuoteLimits>,
     notional_tuning: Option<QuoterNotionalTuning>,
+    holds: guard::Holds,
+    inward: guard::Pending,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -98,6 +101,8 @@ impl Quoter {
             level_spacing: None,
             controls: None,
             notional_tuning: None,
+            holds: Default::default(),
+            inward: Default::default(),
         }
     }
 
@@ -144,6 +149,15 @@ impl Quoter {
 }
 
 impl Actor for Quoter {
+    fn quote_due(&self, now: monte_core::Timestamp) -> bool {
+        self.inward.due(now)
+    }
+
+    fn record_amend(&self, ctx: &ActorContext, side: Side, price: f64,
+                    child: &monte_core::InternalOrderId, timestamp: monte_core::Timestamp) {
+        self.track_hold(ctx, side, price, child, timestamp);
+    }
+
     fn id(&self) -> &ActorId {
         &self.params.id
     }
@@ -312,6 +326,7 @@ impl Actor for Quoter {
         if let Some(tuning) = tuning {
             validate_quote_proportion("reprice_outward_bps", tuning.reprice_outward_bps)?;
             validate_quote_proportion("reprice_inward_bps", tuning.reprice_inward_bps)?;
+            self.validate_guard(tuning.aster_guard)?;
             validate_notional_skew(tuning.local)?;
             if tuning.global.is_some() != self.params.global_skew.is_some() {
                 return Err("quote settings must include configured global position skew".into());
@@ -336,16 +351,24 @@ impl Actor for Quoter {
         ) {
             return Err("actor did not accept quote settings".into());
         }
+        if self.notional_tuning.and_then(|t| t.aster_guard) != tuning.and_then(|t| t.aster_guard) {
+            self.holds.get_mut().clear();
+        }
+        self.inward.clear();
         self.notional_tuning = tuning;
         Ok(())
     }
 
     fn on_signal_update(&self, ctx: &ActorContext) -> Vec<OrderIntent> {
+        if ctx.mode != crate::StrategyMode::Normal {
+            self.inward.clear();
+        }
         if ctx.mode.allows_only_cancels() {
             return self.cancel_all();
         }
 
         let Some(edges) = self.quote_edges(ctx) else {
+            self.inward.clear();
             return self.cancel_all();
         };
 
@@ -353,6 +376,7 @@ impl Actor for Quoter {
         let edges = edges.edges;
         self.quote_side(ctx, Side::Buy, edges.buy_edge_bps, &mut intents);
         self.quote_side(ctx, Side::Sell, edges.sell_edge_bps, &mut intents);
+        self.inward.finish_evaluation();
         intents
     }
 
@@ -360,6 +384,7 @@ impl Actor for Quoter {
         if ctx.fair_value.is_valid {
             Vec::new()
         } else {
+            self.inward.clear();
             self.cancel_all()
         }
     }
@@ -493,6 +518,8 @@ impl Quoter {
         submit_edge_bps: f64,
         intents: &mut Vec<OrderIntent>,
     ) {
+        // Only a continuously eligible target may inherit the prior timer.
+        self.inward.start_evaluation(side);
         let fair_value = match ctx.side_fair_value_number(side) {
             Some(fair_value) if self.side_allowed(ctx, side) => fair_value,
             _ => {
@@ -519,8 +546,12 @@ impl Quoter {
             self.cancel_side(ctx, side, intents);
             return;
         }
+        let base_price = price;
+        let price = self.guarded_price(ctx, side, base_price);
         let quote_quantity = self.controls.map_or(self.params.quantity, |limits| {
-            limits.order_notional_limit / price
+            // Moving a bid out must not increase size and consume the
+            // pipeline's non-increasing quantity allowance.
+            limits.order_notional_limit / price.max(base_price)
         });
         let quantity = order_quantity(
             side,
@@ -643,6 +674,16 @@ impl Quoter {
                 && improves_quote(side, resting.price, desired_price))
             || resting.quantity > desired_quantity
         {
+            if improves_quote(side, resting.price, desired_price)
+                && !ctx.submits_muted_on(side)
+                && (self.wait_for_inward(ctx, resting, desired_price,
+                        resting_edge_bps > cancel_inward_edge_bps)
+                    || self.hold_inward(ctx, resting))
+            {
+                // QuoteLimits already returned zero for an unsafe live order.
+                // A smaller target at the new price alone needs no cancellation.
+                return;
+            }
             self.reprice_side(ctx, side, desired_price, desired_quantity, intents);
         }
     }

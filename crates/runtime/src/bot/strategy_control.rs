@@ -9,6 +9,8 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[path = "strategy_control/persist.rs"]
+mod persist;
 #[path = "strategy_control/log.rs"]
 mod log;
 #[path = "strategy_control/log_file.rs"]
@@ -273,7 +275,29 @@ pub(crate) fn apply_control_command(
             Ok("quote tuning updated")
         }
         StrategyControlCommand::SetQuoterSettings { actor_id, settings } => {
-            engine.strategy.set_quoter_settings(actor_id, *settings)?;
+            if std::env::var("MONTE_SAVE_QUOTE_SETTINGS").as_deref() == Ok("1") {
+                let path = std::env::var_os("MONTE_INITIAL_QUOTE_SETTINGS")
+                    .ok_or("quote settings path missing")?;
+                let current = engine.strategy.actors().iter()
+                    .find(|slot|slot.actor.id()==actor_id)
+                    .and_then(|s| engine.strategy.quoter_controls(s))
+                    .ok_or("no active quote settings")?;
+                let old = monte_core::strategy_telemetry::QuoterSettings {
+                    half_spread_bps: current.half_spread_bps,
+                    fair_mid_offset_bps: current.fair_mid_offset_bps,
+                    order_notional_limit: current.order_notional_limit.ok_or("no order cap")?,
+                    max_position_notional: current.max_position_notional.ok_or("no position cap")?,
+                    tuning: current.notional_tuning,
+                };
+                // No evaluation can interleave with this control operation.
+                engine.strategy.set_quoter_settings(actor_id, *settings)?;
+                if let Err(e) = persist::replace(std::path::Path::new(&path),actor_id,*settings) {
+                    engine.strategy.set_quoter_settings(actor_id,old)?;
+                    return Err(format!("could not persist quote settings: {e}"));
+                }
+            } else {
+                engine.strategy.set_quoter_settings(actor_id, *settings)?;
+            }
             Ok("quote settings updated")
         }
         StrategyControlCommand::ResetHighWaterMark => {

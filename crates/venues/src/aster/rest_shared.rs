@@ -1,6 +1,6 @@
 //! Coalesce simultaneous periodic reads from workers sharing an Aster account.
 //! Only normalized account data is stored, never keys or signed requests.
-use super::Rest;
+use super::{Rest, RestError};
 use crate::worker::now_timestamp_ns;
 use serde::{Serialize, de::DeserializeOwned};
 use std::fs::{File, OpenOptions, TryLockError};
@@ -38,12 +38,12 @@ pub(super) async fn periodic<T: Serialize + DeserializeOwned>(
     rest: &Rest,
     name: &str,
     since: u64,
-) -> Result<Option<T>, String> {
+) -> Result<Option<T>, RestError> {
     let Some(file) = snapshot_file(rest, name) else {
         return Ok(None);
     };
     coalesce(file, since, || async {
-        rest.get(&format!("/fapi/v3/{name}"), &[]).await
+        rest.get_checked(&format!("/fapi/v3/{name}"), &[]).await
     })
     .await
     .map(Some)
@@ -52,8 +52,8 @@ pub(super) async fn periodic<T: Serialize + DeserializeOwned>(
 async fn coalesce<T: Serialize + DeserializeOwned>(
     mut file: File,
     since: u64,
-    fetch: impl AsyncFnOnce() -> Result<T, String>,
-) -> Result<T, String> {
+    fetch: impl AsyncFnOnce() -> Result<T, RestError>,
+) -> Result<T, RestError> {
     // The cutoff is fixed before waiting for another worker's in-flight read.
     let cutoff = since.max(now_timestamp_ns().saturating_sub(500_000_000));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
@@ -67,22 +67,40 @@ async fn coalesce<T: Serialize + DeserializeOwned>(
         }
     }
     let mut bytes = Vec::new();
-    if file.read_to_end(&mut bytes).is_ok()
-        && let Ok((started, data)) = serde_json::from_slice::<(u64, T)>(&bytes)
+    if file.read_to_end(&mut bytes).is_err() {
+        return fetch().await;
+    }
+    // A throttle deadline is shared even when a fill invalidates the snapshot.
+    if let Ok(until) = serde_json::from_slice::<u64>(&bytes)
+        && let Some(left) = until.checked_sub(now_timestamp_ns())
+    {
+        return Err(RestError::Cooldown(Duration::from_nanos(left)));
+    }
+    if let Ok((started, data)) = serde_json::from_slice::<(u64, T)>(&bytes)
         && (cutoff..=now_timestamp_ns()).contains(&started)
     {
         return Ok(data);
     }
     let started = now_timestamp_ns();
-    let data = fetch().await?;
-    // Readers take the same lock and ignore incomplete writes.
-    if let Ok(bytes) = serde_json::to_vec(&(started, &data))
+    let result = fetch().await;
+    let encoded = match &result {
+        Ok(data) => serde_json::to_vec(&(started, data)),
+        Err(error) => {
+            let Some(delay) = error.throttle() else {
+                return result;
+            };
+            let until =
+                now_timestamp_ns().saturating_add(delay.as_nanos().try_into().unwrap_or(u64::MAX));
+            serde_json::to_vec(&until)
+        }
+    };
+    if let Ok(bytes) = encoded
         && file.rewind().is_ok()
         && file.set_len(0).is_ok()
     {
         let _ = file.write_all(&bytes);
     }
-    Ok(data)
+    result
 }
 
 #[cfg(test)]
@@ -117,14 +135,54 @@ mod tests {
         };
         let reads = files.into_iter().map(|file| coalesce(file, 0, &fetch));
         let results = futures_util::future::join_all(reads).await;
-        assert_eq!(results, vec![Ok(1); 5]);
+        assert!(results.iter().all(|result| *result == Ok(1)));
         assert_eq!(count.get(), 1);
         let after_fill = now_timestamp_ns();
         assert_eq!(coalesce(next, after_fill, &fetch).await, Ok(2));
         assert_eq!(
-            coalesce::<i32>(failed, now_timestamp_ns(), async || Err("offline".into())).await,
-            Err("offline".into())
+            coalesce::<i32>(failed, now_timestamp_ns(), async || Err(
+                RestError::Uncertain("offline".into())
+            ))
+            .await,
+            Err(RestError::Uncertain("offline".into()))
         );
+    }
+
+    #[tokio::test]
+    async fn throttle_is_shared_even_after_a_fill_and_expires() {
+        let path = std::env::temp_dir().join(format!(
+            "monte-{}-{}",
+            std::process::id(),
+            now_timestamp_ns()
+        ));
+        let first = File::create_new(&path).unwrap();
+        let mut peer = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let next = File::open(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let throttle = RestError::Rejected {
+            status: reqwest::StatusCode::TOO_MANY_REQUESTS,
+            code: None,
+            message: None,
+            retry_after: Some(Duration::from_secs(30)),
+        };
+        let error = coalesce::<i32>(first, 0, async || Err(throttle))
+            .await
+            .unwrap_err();
+        assert_eq!(error.throttle(), Some(Duration::from_secs(30)));
+        let error = coalesce::<i32>(peer.try_clone().unwrap(), now_timestamp_ns(), async || {
+            panic!("a second worker retried during the cooldown")
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(error, RestError::Cooldown(left) if left > Duration::from_secs(20)));
+        peer.rewind().unwrap();
+        peer.set_len(0).unwrap();
+        peer.write_all(b"1").unwrap();
+        assert_eq!(coalesce(next, 0, async || Ok(7)).await, Ok(7));
     }
 
     #[tokio::test]

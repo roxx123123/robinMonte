@@ -93,6 +93,7 @@ where
 
     pub fn enable_wall_clock_lifecycle_timestamps(&mut self) {
         self.wall_clock_lifecycle_timestamps = true;
+        self.engine.strategy.live_decision_clock = true;
     }
 
     pub fn on_book_update(
@@ -762,6 +763,10 @@ fn merge_action_lifecycle_timestamps(
     target: &mut ActionLifecycleTimestamps,
     source: ActionLifecycleTimestamps,
 ) {
+    if source.request_id.is_some() {
+        target.request_id = source.request_id;
+        target.request_sent = source.request_sent;
+    }
     if source.source_event_ts.is_some() {
         target.source_event_ts = source.source_event_ts;
     }

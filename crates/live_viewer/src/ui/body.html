@@ -71,6 +71,22 @@
   <div id="strategy-divider" class="strategy-divider" role="separator" tabindex="0"
        aria-label="Resize strategy table" aria-orientation="horizontal"
        aria-controls="strategy-grid-scroll" title="Drag to resize; double-click to reset"></div>
+  <details class="chart-viewer" id="chart-viewer" open>
+    <summary title="Collapse charts"><svg class="strategies-chevron" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 5 7 7-7 7"/></svg>Charts <span class="strategy-count" id="chart-title"></span></summary>
+    <div id="history-controls" class="history-controls" hidden>
+      <label>Window <select id="history-hours"><option value="run">Run</option><option value="6h">6h</option><option value="24h" selected>24h</option><option value="3d">3d</option><option value="7d">7d</option><option value="30d">30d</option><option value="all">All</option></select></label>
+      <button id="history-older">Earlier</button><button id="history-newer">Later</button>
+      <span id="history-dates"></span>
+    </div>
+    <div class="history-controls" id="chart-notice" role="status" hidden></div>
+    <div class="chart-body" id="chart-body">
+      <div id="selected-chart"></div>
+      <div id="chart-divider" class="strategy-divider" role="separator" tabindex="0"
+           aria-label="Resize PnL and markout charts" aria-orientation="horizontal"
+           aria-controls="chart-body" title="Drag to resize; double-click to reset"></div>
+      <div id="individual-charts"></div>
+    </div>
+  </details>
   <div class="lower-box">
     <details class="markets-panel" id="markets-panel" open>
       <summary title="Collapse ladders"><svg class="strategies-chevron" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 5 7 7-7 7"/></svg>Ladders</summary>
@@ -123,23 +139,6 @@
       <div class="ladders" id="ladders"></div>
     </details>
     <div class="strategy-panels" id="strategy-panels" hidden>
-      <section class="chart-viewer" id="chart-viewer" aria-labelledby="chart-title" hidden>
-        <div class="log-header">
-          <span class="log-title" id="chart-title">Chart</span>
-          <button type="button" id="chart-close" aria-label="Close chart">Close</button>
-        </div>
-        <div id="history-controls" class="history-controls" hidden>
-          <label>Window <select id="history-hours"><option value="run">Run</option><option value="6h">6h</option><option value="24h" selected>24h</option><option value="3d">3d</option><option value="7d">7d</option><option value="30d">30d</option><option value="all">All</option></select></label>
-          <button id="history-older">Earlier</button><button id="history-newer">Later</button>
-          <span id="history-dates"></span>
-        </div>
-        <div class="chart-body" id="chart-body"></div>
-        <div id="history-fills" class="history-controls" hidden>
-          <label>Fill <select id="history-fill"></select></label>
-          <button id="fills-newer">Newer fills</button><button id="fills-older">Older fills</button>
-          <div id="fill-markouts"></div>
-        </div>
-      </section>
       <section class="log-viewer" id="log-viewer" aria-labelledby="log-title" hidden>
         <div class="log-header">
           <span class="log-title" id="log-title">Log</span>

@@ -187,6 +187,8 @@ impl GlobalPositionProjector {
 }
 
 pub struct StrategyRuntime {
+    pub(crate) decision_ts: monte_core::Timestamp,
+    pub(crate) live_decision_clock: bool,
     pub state: StrategyState,
     actors: Vec<ActorSlot>,
     positions_by_instrument: BTreeMap<InstrumentId, f64>,
@@ -342,6 +344,8 @@ impl StrategyRuntime {
             feeds_show_own_orders: false,
             own_venue_book_orders: None,
             submit_muted_venues: BTreeSet::new(),
+            decision_ts: 0,
+            live_decision_clock: false,
             submit_muted_sides: BTreeMap::new(),
         }
     }
@@ -742,6 +746,14 @@ impl StrategyRuntime {
             })
         };
         ActorContext {
+            // Venue timestamps on acks can precede local observation by an
+            // entire network leg. Keep both ends of a hold on one clock.
+            decision_ts: if self.live_decision_clock {
+                monte_core::wall_timestamp_ns()
+            } else {
+                self.decision_ts
+            },
+            feeds_show_own_orders: self.feeds_show_own_orders,
             instrument_position: self.position_for_instrument(&slot.instrument),
             global_position: self.global_position_for_slot(slot),
             mode: self.state.mode,

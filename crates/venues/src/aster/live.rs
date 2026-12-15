@@ -1,3 +1,4 @@
+use super::budget::{Traffic,urgent};
 use super::orders::{ClosedOrders, Order, StreamOrder, side_name};
 use super::rest::{Rest, RestError, Signer, check_account, periodic_position};
 use super::{VENUE, fetch_perp_definitions};
@@ -19,6 +20,9 @@ use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
+
+#[path = "live_recovery.rs"]
+mod recovery;
 
 const ORDER_PATH: &str = "/fapi/v3/order";
 const OPEN_PATH: &str = "/fapi/v3/openOrders";
@@ -89,23 +93,8 @@ pub fn connect_aster_live_venue(
                 if account.working_orders != 0 {
                     return Err("Aster reported a working order at startup".to_owned());
                 }
-                let result: ListenKey = stream_action(&rest, Method::POST).await?;
-                if result.listen_key.is_empty()
-                    || !result
-                        .listen_key
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
-                {
-                    return Err("Aster returned an invalid listen key".into());
-                }
-                let stream = format!(
-                    "{}/ws/{}",
-                    config.stream_url.trim_end_matches('/'),
-                    result.listen_key
-                );
-                let socket = connect(&stream)
-                    .await
-                    .map_err(|_| "could not connect to the Aster private stream".to_owned())?;
+                let socket = recovery::open_stream(&rest, &config.stream_url)
+                    .await.map_err(|error| error.to_string())?;
                 Ok((account.position, socket))
             })?;
             let session = Session {
@@ -113,7 +102,8 @@ pub fn connect_aster_live_venue(
                 symbol: config.symbol,
                 instrument: config.instrument,
                 units,
-                socket,
+                socket: Some(socket),
+                stream_url: config.stream_url,
                 position,
                 position_revision: 0,
                 orders: BTreeMap::new(),
@@ -137,16 +127,15 @@ struct ListenKey {
 async fn stream_action<T: serde::de::DeserializeOwned>(
     rest: &Rest,
     method: Method,
-) -> Result<T, String> {
+) -> Result<T, RestError> {
     rest.request(
         method,
         STREAM_PATH,
         &[],
-        rest.signer.next_nonce()?,
+        rest.signer.next_nonce().map_err(RestError::Local)?,
         &mut ActionLifecycleTimestamps::default(),
     )
     .await
-    .map_err(|error| format!("Aster listen key: {error}"))
 }
 
 #[derive(Debug, Deserialize)]
@@ -247,10 +236,10 @@ enum RestResult {
         put: bool,
         result: Result<OrderReply, RestError>,
     },
-    Position(u64, Result<f64, String>),
-    Keepalive(Result<Value, String>),
-    Reconcile(String, Result<OrderStatusReply, String>),
-    RecoveryCancel(String, Result<OrderReply, RestError>),
+    Position(u64, Result<f64, RestError>),
+    Keepalive(Result<Value, RestError>),
+    Reconcile(String, Result<OrderStatusReply, RestError>),
+    RecoveryCancel(String, Result<OrderReply, RestError>, Option<(InternalOrderId, u64, ActionLifecycleTimestamps)>),
 }
 
 struct Session {
@@ -258,7 +247,8 @@ struct Session {
     symbol: String,
     instrument: InstrumentId,
     units: OrderUnits,
-    socket: Socket,
+    socket: Option<Socket>,
+    stream_url: String,
     position: f64,
     position_revision: u64,
     orders: BTreeMap<String, Order>,
@@ -271,7 +261,7 @@ struct Session {
 
 impl Session {
     async fn run(mut self) {
-        let result = self.trade().await;
+        let result = self.trade(now_timestamp_ns()).await;
         if let Err(error) = result.as_ref() {
             self.output.stop(ExecutionError::new(error.clone()));
         }
@@ -321,12 +311,15 @@ impl Session {
         Ok(orders)
     }
 
-    async fn trade(&mut self) -> Result<(), String> {
+    async fn trade(&mut self, start_ns: u64) -> Result<(), String> {
         let mut queued = VecDeque::new();
-        let result = self.trade_loop(&mut queued).await;
+        let result = self.trade_loop(&mut queued, start_ns).await;
         for (id, requests) in std::mem::take(&mut self.timings) {
-            for (_, timing) in requests {
-                self.output.time(id.clone(), timing.unwrap_or_default());
+            for (nonce, timing) in requests {
+                self.output.time(id.clone(), timing.unwrap_or(ActionLifecycleTimestamps {
+                    request_id: Some(nonce),
+                    ..Default::default()
+                }));
             }
         }
         for command in queued {
@@ -335,18 +328,25 @@ impl Session {
         result
     }
 
-    async fn trade_loop(&mut self, queued: &mut VecDeque<WorkerCommand>) -> Result<(), String> {
+    async fn trade_loop(&mut self, queued: &mut VecDeque<WorkerCommand>, start_ns: u64) -> Result<(), String> {
         let period = Duration::from_secs(5);
-        let delay = period - Duration::from_nanos(now_timestamp_ns() % period.as_nanos() as u64);
+        let delay = period - Duration::from_nanos(start_ns % period.as_nanos() as u64);
         let mut heartbeat = tokio::time::interval_at(tokio::time::Instant::now() + delay, period);
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut keepalive = tokio::time::interval(Duration::from_secs(20 * 60));
         let mut position_since = now_timestamp_ns();
         keepalive.tick().await;
         let mut last_frame = Instant::now();
-        let mut mismatch = false;
+        let mut guard = recovery::PositionGuard::default();
         let mut position_check = false;
+        let mut stream_confirmed = true;
+        let mut reconnect: Option<BoxFuture<'static, Socket>> = None;
         let mut requests = RestTasks::new();
+        // Startup already verified the account. Do not clear fresh quotes
+        // merely because the file retains a historical throttle timestamp.
+        let mut seen_epoch=now_timestamp_ns();
+        let mut watch=tokio::time::interval(Duration::from_millis(100));
+        watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             if self.commands.is_closed() {
                 return if self.timings.is_empty() {
@@ -355,20 +355,42 @@ impl Session {
                     Err("Aster worker shut down with REST requests in flight".into())
                 };
             }
-            let blocked_until = self
+            if self.socket.is_none() && reconnect.is_none() {
+                // Invalidate any position response requested before the gap.
+                self.position_revision += 1;
+                guard.stream_lost();
+                reconnect = Some(Box::pin(recovery::reconnect(
+                    self.rest.clone(), self.stream_url.clone(),
+                )));
+            }
+            if guard.paused() {
+                let revision = self.position_revision;
+                self.pause_quotes(queued)?;
+                if self.position_revision != revision { position_since = now_timestamp_ns(); }
+            }
+            let mut blocked_until = self
                 .rate_limited_until
                 .filter(|until| *until > Instant::now());
             // Use the reserved cancellation slots. No new child is admitted while
             // the exchange order is quarantined. A DELETE reply alone is not final.
             if blocked_until.is_none() {
                 while requests.len() < MAX_REST_IN_FLIGHT {
-                    let Some(cancel) = self.recovery_cancel()? else { break };
-                    requests.push(cancel);
+                    let Some(mut cancel) = self.recovery_cancel()? else { break };
+                    // Commit immediately. A terminal stream event must not
+                    // overtake the first poll of a queued recovery DELETE.
+                    match poll!(&mut cancel) {
+                        Poll::Pending => requests.push(cancel),
+                        Poll::Ready(result) => {
+                            self.on_rest_result(result)?;
+                            blocked_until=self.rate_limited_until.filter(|t|*t>Instant::now());
+                            if blocked_until.is_some() {break}
+                        }
+                    }
                 }
             }
             let recovery_deadline = self.orders.values().filter_map(|o| o.deferred_deadline).min();
             let can_dispatch =
-                blocked_until.is_none()
+                (blocked_until.is_none() || guard.paused())
                     && command_index(queued, requests.len(), &self.orders).is_some();
             tokio::select! {
                 _ = async {
@@ -383,9 +405,25 @@ impl Session {
                     }
                     if self.position_revision != revision { position_since = now_timestamp_ns(); }
                 }
-                frame = self.socket.next() => {
-                    let text = read_frame(&mut self.socket, frame, VENUE).await?;
+                socket = async { reconnect.as_mut().unwrap().await }, if reconnect.is_some() => {
+                    reconnect = None;
+                    self.socket = Some(socket);
+                    stream_confirmed = false;
                     last_frame = Instant::now();
+                    position_since = now_timestamp_ns();
+                    keepalive.reset();
+                    eprintln!("Aster private stream reconnected; waiting for order and position verification");
+                }
+                frame = async { self.socket.as_mut().unwrap().next().await }, if self.socket.is_some() => {
+                    let text = match read_frame(self.socket.as_mut().unwrap(), frame, VENUE).await {
+                        Ok(text) => text,
+                        Err(error) => {
+                            self.disconnect(&error);
+                            continue;
+                        }
+                    };
+                    last_frame = Instant::now();
+                    stream_confirmed = true;
                     if let Some(text) = text {
                         let revision = self.position_revision;
                         self.on_stream(&text)?;
@@ -396,16 +434,15 @@ impl Session {
                 }
                 Some(result) = requests.next(), if !requests.is_empty() => {
                     match result {
+                        RestResult::Keepalive(result) => {
+                            if let Err(error) = result {
+                                self.disconnect(&format!("listen key renewal failed: {error}"));
+                            }
+                        }
                         RestResult::Position(revision, actual) => {
                             position_check = false;
-                            let actual = actual?;
-                            if self.position_revision == revision {
-                                let different = (actual - self.position).abs() > self.units.step_size() * 0.25;
-                                if mismatch && different {
-                                    return Err("Aster venue position does not reconcile to strategy fills".into());
-                                }
-                                mismatch = different;
-                            }
+                            guard.observe(actual, self.position_revision == revision,
+                                self.position, self.units.step_size() * 0.25)?;
                         }
                         result => {
                             let revision = self.position_revision;
@@ -424,7 +461,7 @@ impl Session {
                 _ = std::future::ready(()), if can_dispatch => {
                     // A cancel already in the strategy queue goes before a new
                     // submit, even if the submit was queued first.
-                    while queued.len() < COMMAND_CAPACITY {
+                    while !guard.paused() && queued.len() < COMMAND_CAPACITY {
                         let Ok(command) = self.commands.try_recv() else { break };
                         queued.push_back(command);
                     }
@@ -444,18 +481,41 @@ impl Session {
                         tokio::time::sleep_until(until.into()).await;
                     }
                 }, if blocked_until.is_some() => {}
-                _ = heartbeat.tick() => {
-                    if last_frame.elapsed() > Duration::from_secs(20) {
-                        return Err("Aster private stream silent".into());
+                _ = watch.tick(), if self.rest.gate.is_some() => {
+                    let epoch=self.rest.gate.as_ref().unwrap().epoch()
+                        .map_err(|e|format!("Aster shared recovery: {e}"))?;
+                    if epoch>seen_epoch {
+                        seen_epoch=epoch;
+                        self.position_revision+=1;
+                        position_since=now_timestamp_ns();
+                        guard.stream_lost();
                     }
-                    self.socket.send(Message::Ping(Vec::new().into())).await.map_err(|_| "Aster private stream ping failed")?;
+                }
+                _ = heartbeat.tick() => {
+                    if let Some(socket) = &mut self.socket {
+                        if last_frame.elapsed() > Duration::from_secs(20) {
+                            self.disconnect("private stream silent");
+                            continue;
+                        }
+                        if socket.send(Message::Ping(Vec::new().into())).await.is_err() {
+                            self.disconnect("private stream ping failed");
+                            continue;
+                        }
+                        if !guard.paused() && self.orders.values().any(|order| {
+                            !order.cancel_requested && order.waiting_for.is_some_and(|start| start.elapsed() > ORDER_UPDATE_TIMEOUT)
+                        }) {
+                            self.disconnect("missing private order update");
+                            continue;
+                        }
+                    }
                     if blocked_until.is_none() {
                         for (client, order) in &mut self.orders {
-                            if !order.waiting_for.is_some_and(|start| start.elapsed() > ORDER_UPDATE_TIMEOUT) {
+                            if !(guard.paused() && order.cancel_needs_update)
+                                && !order.waiting_for.is_some_and(|start| start.elapsed() > ORDER_UPDATE_TIMEOUT) {
                                 continue;
                             }
-                            if !order.cancel_requested {
-                                return Err("Aster order did not receive its private-stream update".into());
+                            if !order.cancel_requested || order.retry_cancel || order.cancels_in_flight > 0 {
+                                continue;
                             }
                             if order.checking_cancel || requests.len() >= MAX_REST_IN_FLIGHT - CANCEL_RESERVE {
                                 continue;
@@ -463,20 +523,22 @@ impl Session {
                             order.checking_cancel = true;
                             let (rest, symbol, client) = (self.rest.clone(), self.symbol.clone(), client.clone());
                             requests.push(Box::pin(async move {
-                                let result = rest.get(ORDER_PATH, &[("symbol", &symbol), ("origClientOrderId", &client)]).await;
+                                let result = rest.get_checked(ORDER_PATH, &[("symbol", &symbol), ("origClientOrderId", &client)]).await;
                                 RestResult::Reconcile(client, result)
                             }));
                         }
-                        if !position_check && requests.len() < MAX_REST_IN_FLIGHT - CANCEL_RESERVE {
+                        if self.socket.is_some() && stream_confirmed && !position_check && requests.len() < MAX_REST_IN_FLIGHT - CANCEL_RESERVE
+                            && guard.ready(self.orders.is_empty() && requests.is_empty()) {
                             position_check = true;
+                            let recovering = guard.paused();
                             let (rest, symbol, revision) = (self.rest.clone(), self.symbol.clone(), self.position_revision);
                             requests.push(Box::pin(async move {
-                                RestResult::Position(revision, periodic_position(&rest, &symbol, position_since).await)
+                                RestResult::Position(revision, recovery::check_position(&rest, &symbol, position_since, recovering).await)
                             }));
                         }
                     }
                 }
-                _ = keepalive.tick() => {
+                _ = keepalive.tick(), if self.socket.is_some() => {
                     let rest = self.rest.clone();
                     requests.push(Box::pin(async move {
                         RestResult::Keepalive(stream_action(&rest, Method::PUT).await)
@@ -487,20 +549,48 @@ impl Session {
     }
 
     fn recovery_cancel(&mut self) -> Result<Option<BoxFuture<'static, RestResult>>, String> {
-        let Some((client, order)) = self.orders.iter_mut().find(|(_, o)|
-            (o.recovering || o.emergency_cancel) && o.cancels_in_flight == 0 && !o.cancel_needs_update)
+        let Some((client, _)) = self.orders.iter().filter(|(_, o)|
+            (o.recovering || o.emergency_cancel || o.retry_cancel) && o.cancels_in_flight == 0 && !o.cancel_needs_update && !o.checking_cancel)
+            .min_by_key(|(_,o)|(!urgent(o) && !o.waiting_for.is_some_and(|w|w.elapsed()>=Duration::from_millis(500)),o.waiting_for))
         else { return Ok(None) };
         let client = client.clone();
+        let nonce = self.rest.signer.next_nonce()?;
+        self.cancel_by_id(client, nonce, None)
+    }
+
+    // Internal reconciliation has no strategy action. A user-visible cancel must
+    // retain its own timing even if a terminal stream update wins the race.
+    fn cancel_by_id(&mut self, client: String, nonce: u64, target: Option<InternalOrderId>)
+        -> Result<Option<BoxFuture<'static, RestResult>>, String>
+    {
+        let Some(order) = self.orders.get_mut(&client) else {
+            if let Some(id) = target {
+                self.record_timing(&id, nonce, Some(Default::default()));
+            }
+            return Ok(None);
+        };
         let id = order.venue_id.to_string();
+        let priority=if urgent(order) || order.waiting_for.is_some_and(|w|w.elapsed()>=Duration::from_millis(500)){Traffic::Urgent}else{Traffic::Cancel};
         let symbol = self.symbol.clone();
         let rest = self.rest.clone();
-        let nonce = rest.signer.next_nonce()?;
         order.begin_cancel();
+        if let Some(key) = &target {
+            self.record_timing(key, nonce, None);
+        }
         Ok(Some(Box::pin(async move {
-            let result = rest.request(Method::DELETE, ORDER_PATH,
+            let mut timing = ActionLifecycleTimestamps::default();
+            let result = rest.scheduled(Method::DELETE, ORDER_PATH,
                 &[("symbol", symbol.as_str()), ("orderId", id.as_str())],
-                nonce, &mut ActionLifecycleTimestamps::default()).await;
-            RestResult::RecoveryCancel(client, result)
+                nonce, &mut timing,(None,Some(priority))).await;
+            // Guard and reconciliation retries have no strategy action to
+            // consume. Keep them separately observable without stealing a slot.
+            if target.is_none() {
+                eprintln!(
+                    "Aster internal DELETE order_id={id} request_id={nonce} send_start_ts={:?} send_done_ts={:?} success={}",
+                    timing.send_start_ts, timing.send_done_ts, result.is_ok()
+                );
+            }
+            RestResult::RecoveryCancel(client, result, target.map(|key| (key, nonce, timing)))
         })))
     }
 
@@ -596,9 +686,8 @@ impl Session {
                     self.close_order(client);
                 }
             }
-            Some("listenKeyExpired" | "MARGIN_CALL") => {
-                return Err("Aster reported an expired private stream or margin call".into());
-            }
+            Some("listenKeyExpired") => self.disconnect("listen key expired"),
+            Some("MARGIN_CALL") => return Err("Aster reported a margin call".into()),
             Some("ACCOUNT_CONFIG_UPDATE") if value["ai"]["d"] == true => {
                 return Err("Aster switched to hedge position mode".into());
             }
@@ -619,6 +708,7 @@ impl Session {
                 return Err(error);
             }
         };
+        let outward=is_outward(&command,&self.orders);
         let (method, client, params) = match &command {
             WorkerCommand::Submit(request)
                 if request.instrument == self.instrument
@@ -626,6 +716,12 @@ impl Session {
                     && request.time_in_force == TimeInForce::Gtc
                     && request.post_only =>
             {
+                if self.orders.values().any(|o| o.cancel_requested && o.request.side == request.side) {
+                    self.closed.add(String::new(), request.internal_order_id.clone());
+                    self.reject_local(&command, nonce, RejectReason::LocalDeferred(
+                        "Aster cancellation pending reconciliation".into()));
+                    return Ok(None);
+                }
                 let reducing = (request.side == Side::Buy && self.position < 0.0
                     || request.side == Side::Sell && self.position > 0.0)
                     && request.quantity <= self.position.abs() + 1e-9;
@@ -658,10 +754,12 @@ impl Session {
                 let next = &change.submit;
                 let parent = &change.cancel.internal_order_id;
                 let Some((client, order)) = self.orders.iter().find(|(_, o)| &o.latest().internal_order_id == parent) else {
-                    self.output.answered_locally(&command);
+                    self.record_timing(&next.internal_order_id, nonce, Some(Default::default()));
                     if !self.closed.has_internal(parent) {
                         return Err("unknown Aster amend parent".into());
                     }
+                    // A queued descendant may refer to this never-sent child.
+                    self.closed.add(String::new(), next.internal_order_id.clone());
                     self.output.emit(change.replacement().parent_gone(now_timestamp_ns(), None));
                     return Ok(None);
                 };
@@ -698,7 +796,7 @@ impl Session {
                 } else {
                     if order.amend.is_some() {
                         // The pending child must be confirmed before a fallback DELETE.
-                        self.output.answered_locally(&command);
+                        self.record_timing(&next.internal_order_id, nonce, Some(Default::default()));
                         self.closed.add(String::new(), next.internal_order_id.clone());
                         self.output.emit_all(change.replacement().rejected(
                             now_timestamp_ns(), RejectReason::BatchRolledBack, None,
@@ -719,9 +817,11 @@ impl Session {
                 if let Some(index) = queued.iter().position(|command| {
                     matches!(command, WorkerCommand::Submit(submit) if submit.internal_order_id == cancel.internal_order_id)
                 }) {
-                    let submit = queued.remove(index).expect("submit was queued");
-                    self.output.answered_locally(&submit);
-                    self.output.answered_locally(&command);
+                    // Two local completions, in the original action order.
+                    let cancel_id = self.rest.signer.next_nonce()?;
+                    queued.remove(index).expect("submit was queued");
+                    self.record_timing(&cancel.internal_order_id, nonce, Some(Default::default()));
+                    self.record_timing(&cancel.internal_order_id, cancel_id, Some(Default::default()));
                     self.closed.add(format!("{ORDER_PREFIX}{nonce:x}"), cancel.internal_order_id.clone());
                     self.output.emit(OrderEvent::CancelAccepted {
                         timestamp: now_timestamp_ns(),
@@ -730,24 +830,25 @@ impl Session {
                     });
                     return Ok(None);
                 }
+                // The stable venue order can have several internal versions.
+                // Keep one pending intent, even after a DELETE acknowledgement.
+                if let Some(o) = self.orders.values().find(|o| o.cancel_requested &&
+                    (o.request.internal_order_id == cancel.internal_order_id ||
+                    o.latest().internal_order_id == cancel.internal_order_id)) {
+                    eprintln!("aster_cancel merged request_id={nonce} order_id={}", o.venue_id);
+                    self.record_timing(&cancel.internal_order_id, nonce, Some(Default::default()));
+                    return Ok(None);
+                }
                 // A PUT never changes the exchange order ID. Cancel that ID
                 // immediately even if a private amendment is still pending.
-                if let Some((_, order)) = self.orders.iter_mut().find(|(_,o)|
+                if let Some((client, order)) = self.orders.iter_mut().find(|(_,o)|
                     o.venue_id != 0 && o.amend.is_some() && !o.cancel_requested
                         && o.latest().internal_order_id == cancel.internal_order_id)
                 {
-                    self.output.answered_locally(&command);
-                    // Only overlapping PUTs can leave the effective child ambiguous.
-                    // With one PUT, keep consuming its validated private confirmation
-                    // so later trades and the terminal cancel follow the child.
-                    order.recovering = order.next_amend.is_some() || !order.deferred.is_empty();
-                    order.emergency_cancel = !order.recovering;
-                    order.cancel_requested = true;
-                    order.waiting_for = Some(Instant::now());
-                    order.deferred_deadline = None;
-                    let buffered = std::mem::take(&mut order.deferred);
+                    let client = client.clone();
+                    let buffered = Self::prepare_emergency_cancel(order);
                     for frame in buffered { self.on_stream(&frame)?; }
-                    return Ok(None);
+                    return self.cancel_by_id(client, nonce, Some(cancel.internal_order_id.clone()));
                 }
                 let order = self
                     .orders
@@ -788,6 +889,13 @@ impl Session {
                 return Ok(None);
             }
         };
+        let priority=match method {
+            Method::DELETE if urgent(&self.orders[&client])=>Traffic::Urgent,
+            Method::DELETE=>Traffic::Cancel,
+            Method::PUT if outward=>Traffic::Outward,
+            Method::PUT=>Traffic::Inward,
+            _=>Traffic::Submit,
+        };
         self.record_timing(command.internal_order_ids()[0], nonce, None);
         let rest = self.rest.clone();
         Ok(Some(Box::pin(async move {
@@ -796,9 +904,15 @@ impl Session {
                 .map(|(name, value)| (*name, value.as_str()))
                 .collect();
             let mut timing = ActionLifecycleTimestamps::default();
+            let decision=match &command {
+                WorkerCommand::Submit(r)=>Some(r.timestamp),
+                WorkerCommand::Replace(r)=>Some(r.submit.timestamp),
+                WorkerCommand::Cancel(r)=>Some(r.timestamp),
+                _=>None,
+            };
             let put = method == Method::PUT;
             let result = rest
-                .request(method, ORDER_PATH, &params, nonce, &mut timing)
+                .scheduled(method, ORDER_PATH, &params, nonce, &mut timing, (decision,Some(priority)))
                 .await;
             RestResult::Order {
                 command,
@@ -811,6 +925,12 @@ impl Session {
         })))
     }
 
+    fn defer_rest(&mut self, delay: Duration) -> Result<(), String> {
+        let until = Instant::now().checked_add(delay).ok_or("invalid Aster rate limit delay")?;
+        self.rate_limited_until = self.rate_limited_until.max(Some(until));
+        Ok(())
+    }
+
     fn on_rest_result(&mut self, result: RestResult) -> Result<(), String> {
         let (command, client, nonce, timing, put, result) = match result {
             RestResult::Order {
@@ -821,9 +941,15 @@ impl Session {
                 put,
                 result,
             } => (command, client, nonce, timing, put, result),
-            RestResult::Keepalive(result) => return result.map(|_| ()),
-            RestResult::RecoveryCancel(client, result) => {
+            RestResult::RecoveryCancel(client, result, action) => {
+                if let Some((id, nonce, timing)) = action {
+                    self.record_timing(&id, nonce, Some(timing));
+                }
                 let Some(order) = self.orders.get_mut(&client) else { return Ok(()) };
+                if let Err(error) = &result && let Some(delay) = error.throttle() {
+                    order.defer_cancel();
+                    return self.defer_rest(delay);
+                }
                 match result {
                     Ok(reply) if reply.symbol == self.symbol && reply.client_order_id == client
                         && reply.order_id == order.venue_id => {}
@@ -836,7 +962,16 @@ impl Session {
             }
             RestResult::Reconcile(client, result) => {
                 if let Some(order) = self.orders.get_mut(&client) {
-                    let state = result?;
+                    if let Err(RestError::Uncertain(error)) = &result {
+                        order.checking_cancel = false;
+                        eprintln!("Aster order reconciliation unavailable: {error}; retrying");
+                        return Ok(());
+                    }
+                    if let Err(error) = &result && let Some(delay) = error.throttle() {
+                        order.checking_cancel = false;
+                        return self.defer_rest(delay);
+                    }
+                    let state = result.map_err(|error| error.to_string())?;
                     if state.order.symbol != self.symbol || state.order.client_order_id != client {
                         return Err(
                             "Aster returned the wrong order during cancel reconciliation".into(),
@@ -847,6 +982,9 @@ impl Session {
                         state.order.update_time,
                         &self.output,
                     )?;
+                    if order.still_open(&state.status, &state.executed_qty)? {
+                        return Ok(());
+                    }
                     order.reconcile_cancel(
                         &state.status,
                         &state.executed_qty,
@@ -857,25 +995,15 @@ impl Session {
                 }
                 return Ok(());
             }
-            RestResult::Position(..) => unreachable!("position reconciled by the event loop"),
+            RestResult::Position(..) | RestResult::Keepalive(..) => unreachable!("handled by the event loop"),
         };
 
         self.record_timing(command.internal_order_ids()[0], nonce, Some(timing));
-        if let Err(RestError::Rejected {
-            status,
-            code,
-            retry_after,
-            ..
-        }) = &result
-            && (status.as_u16() == 429 || *code == Some(-1003))
-        {
-            let delay = retry_after
-                .unwrap_or(Duration::from_secs(1))
-                .max(Duration::from_secs(1));
-            let until = Instant::now()
-                .checked_add(delay)
-                .ok_or("invalid Aster rate limit delay")?;
-            self.rate_limited_until = self.rate_limited_until.max(Some(until));
+        if let Err(error) = &result && let Some(delay) = error.throttle() {
+            // Local quote budget contention must not stall a safety DELETE.
+            if !matches!(error, RestError::Cooldown(_)) || (!put && !matches!(command,WorkerCommand::Submit(_))) {
+                self.defer_rest(delay)?;
+            }
         }
         let Some(order) = self.orders.get_mut(&client) else {
             // A private terminal update can beat either REST reply.
@@ -918,6 +1046,9 @@ impl Session {
                 if is_cancel {
                     order.finish_cancel(true);
                 }
+            }
+            Err(error) if is_cancel && error.throttle().is_some() => {
+                order.defer_cancel();
             }
             Err(error) if is_cancel => {
                 let needs_update = matches!(
@@ -988,6 +1119,11 @@ impl Session {
         nonce: u64,
         timing: Option<ActionLifecycleTimestamps>,
     ) {
+        let timing = timing.map(|mut t| {
+            t.request_id = Some(nonce);
+            t.request_sent = Some(t.send_start_ts.is_some());
+            t
+        });
         let times = self.timings.entry(id.clone()).or_default();
         if let Some((_, entry)) = times.iter_mut().find(|(key, _)| *key == nonce) {
             *entry = timing;
@@ -1004,6 +1140,16 @@ impl Session {
     }
 }
 
+fn is_outward(command:&WorkerCommand,orders:&BTreeMap<String,Order>)->bool {
+    let WorkerCommand::Replace(change)=command else{return false};
+    let next=&change.submit;
+    orders.values().map(Order::latest).any(|old|old.internal_order_id==change.cancel.internal_order_id &&
+        (next.quantity<old.quantity || match next.side {
+            Side::Buy=>next.price<old.price,
+            Side::Sell=>next.price>old.price,
+        }))
+}
+
 fn command_index(
     commands: &VecDeque<WorkerCommand>,
     in_flight: usize,
@@ -1012,6 +1158,7 @@ fn command_index(
     if in_flight >= MAX_REST_IN_FLIGHT {
         return None;
     }
+    let mut best=usize::MAX;
     let mut next = None;
     for (index, command) in commands.iter().enumerate() {
         match command {
@@ -1027,17 +1174,28 @@ fn command_index(
                 }) || commands.iter().any(|queued| matches!(queued, WorkerCommand::Replace(change)
                     if change.submit.internal_order_id == cancel.internal_order_id));
                 if !pending {
-                    return Some(index);
+                    if orders.values().any(|o|o.latest().internal_order_id==cancel.internal_order_id && urgent(o))
+                        || now_timestamp_ns().saturating_sub(cancel.timestamp)>=500_000_000 {
+                        return Some(index);
+                    }
+                    if best>1 {best=1; next=Some(index);}
                 }
             }
             WorkerCommand::CancelAll(_) => return Some(index),
+            // A blocked PUT may still be queued after the private stream has
+            // advanced the prior version. Do not dispatch its child first.
+            WorkerCommand::Replace(change) if commands.iter().take(index).any(|earlier| {
+                matches!(earlier, WorkerCommand::Replace(parent)
+                    if parent.submit.internal_order_id == change.cancel.internal_order_id)
+            }) => {}
             WorkerCommand::Replace(change) if orders.values().any(|order| {
                 order.latest().internal_order_id == change.cancel.internal_order_id
                     && (!order.deferred.is_empty() || order.puts >= 2 || order.cancel_requested || order.next_amend.is_some()
                         || (order.amend.is_some() && order.amend_count >= 9_999))
             }) => {}
-            _ if next.is_none() && in_flight < MAX_REST_IN_FLIGHT - CANCEL_RESERVE => {
-                next = Some(index);
+            _ if in_flight < MAX_REST_IN_FLIGHT - CANCEL_RESERVE => {
+                let rank=if is_outward(command,orders){3}else{4};
+                if rank<best {best=rank;next=Some(index);}
             }
             _ => {}
         }
@@ -1047,6 +1205,12 @@ fn command_index(
 
 fn reject_reason(error: RestError) -> RejectReason {
     let message = error.to_string();
+    // A failed final admission check has no HTTP response. Reserve
+    // RateLimited for genuine exchange refusals, including -1003/-1015.
+    if matches!(error, RestError::Cooldown(_)) {
+        return RejectReason::LocalDeferred(message);
+    }
+    if error.throttle().is_some() { return RejectReason::RateLimited(message); }
     match error {
         RestError::Local(_) => RejectReason::InvalidOrder(message),
         RestError::Rejected {
@@ -1063,11 +1227,6 @@ fn reject_reason(error: RestError) -> RejectReason {
             code: Some(-2011 | -2013),
             ..
         } => RejectReason::OrderNotLive(message),
-        RestError::Rejected { status, code, .. }
-            if status.as_u16() == 429 || code == Some(-1003) =>
-        {
-            RejectReason::RateLimited(message)
-        }
         _ => RejectReason::VenueError(message),
     }
 }

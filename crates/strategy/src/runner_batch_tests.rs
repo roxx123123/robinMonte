@@ -259,6 +259,8 @@ fn a_submit_and_its_cancel_both_wait_for_timing() {
         runner.venue.timings.push(TimedActionLifecycle::new(
             "a".into(),
             ActionLifecycleTimestamps {
+                request_id: Some(1000 + start),
+                request_sent: Some(true),
                 send_start_ts: Some(start),
                 ..Default::default()
             },
@@ -277,14 +279,16 @@ fn a_submit_and_its_cancel_both_wait_for_timing() {
             (
                 record.action_type,
                 record.lifecycle_timestamps.send_start_ts,
+                record.lifecycle_timestamps.request_id,
+                record.lifecycle_timestamps.request_sent,
             )
         })
         .collect();
     assert_eq!(
         written,
         [
-            (ActionType::Submit, Some(10)),
-            (ActionType::Cancel, Some(30))
+            (ActionType::Submit, Some(10), Some(1010), Some(true)),
+            (ActionType::Cancel, Some(30), Some(1030), Some(true))
         ]
     );
 }

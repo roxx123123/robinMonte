@@ -45,6 +45,8 @@ pub(crate) const ACTIONS_CSV_HEADER: &[&str] = &[
     "best_bid_quantity",
     "best_ask_price",
     "best_ask_quantity",
+    "request_id",
+    "request_sent",
 ];
 
 pub(crate) const RESPONSES_CSV_HEADER: &[&str] = &[
@@ -603,7 +605,9 @@ pub(crate) fn write_action_csv_row(
     row.field_option_f64(record.bbo.best_bid_price)?;
     row.field_option_f64(record.bbo.best_bid_quantity)?;
     row.field_option_f64(record.bbo.best_ask_price)?;
-    row.field_option_f64(record.bbo.best_ask_quantity)
+    row.field_option_f64(record.bbo.best_ask_quantity)?;
+    row.field_option_u64(record.lifecycle_timestamps.request_id)?;
+    row.field_option_str(record.lifecycle_timestamps.request_sent.map(|v| if v { "true" } else { "false" }))
 }
 
 fn write_action_lifecycle_timestamps(
@@ -1212,6 +1216,8 @@ mod tests {
                 send_start_ts: Some(7),
                 send_done_ts: Some(8),
                 receipt_poll_start_ts: Some(9),
+                request_id: Some(12345),
+                request_sent: Some(true),
             },
             strategy_id: StrategyId::from("Strategy:s"),
             prod_strategy_id: 42,
@@ -1265,6 +1271,8 @@ mod tests {
 
         let (actions, responses) = writer.into_strings();
         assert!(actions.contains("100,1,2,3,4,5,6,7,8,9,Strategy:s"));
+        assert!(actions.lines().next().unwrap().ends_with(",request_id,request_sent"));
+        assert!(actions.lines().nth(1).unwrap().ends_with(",12345,true"));
         assert!(responses.contains("101,10,11,12,13,14,accepted"));
     }
 

@@ -34,10 +34,16 @@ pub(crate) fn build(
     let private_key =
         strategy_key::from_env_named(config.private_key_env()).map_err(RuntimeBuildError::Venue)?;
     if let Some(lane) = monte_venues::aster::nonce_lane().map_err(RuntimeBuildError::Venue)? {
-        let symbol = venue.symbol.as_deref().ok_or(RuntimeBuildError::MissingField("venue.symbol"))?;
+        let symbol = venue
+            .symbol
+            .as_deref()
+            .ok_or(RuntimeBuildError::MissingField("venue.symbol"))?;
         crate::wallet_lock::claim_shared_aster_account(&format!("aster-user-{user}"))?;
         crate::wallet_lock::claim_shared_aster_account(&format!("aster-signer-{signer}"))?;
-        crate::wallet_lock::claim_account(&format!("aster-{user}-{}", symbol.to_ascii_uppercase()))?;
+        crate::wallet_lock::claim_account(&format!(
+            "aster-{user}-{}",
+            symbol.to_ascii_uppercase()
+        ))?;
         crate::wallet_lock::claim_account(&format!("aster-{signer}-nonce-{lane}"))?;
     } else {
         crate::wallet_lock::claim_account(&format!("aster-user-{user}"))?;
@@ -75,37 +81,105 @@ pub(crate) fn build(
     ))
 }
 
-// Reserve before the manager creates a child. A suppressed inward quote is
+// Preview before the manager creates a child. A suppressed inward quote is
 // recomputed on the next signal; it never sits in a queue at a stale price.
-pub(crate) fn admit(intent: monte_actors::OrderIntent, manager: &monte_execution::OrderManager)
-    -> Option<monte_actors::OrderIntent>
-{
+pub(crate) fn admit(
+    intent: monte_actors::OrderIntent,
+    engine: &monte_strategy::StrategyEngine,
+) -> Option<monte_actors::OrderIntent> {
     use monte_actors::{OrderIntent, preferred_resting_order};
     use monte_core::Side;
-    use monte_venues::aster::budget::{reserve, Traffic};
+    use monte_venues::aster::budget::{Traffic, preview};
+    let manager = &engine.order_manager;
+    if let OrderIntent::Cancel {
+        actor_id,
+        instrument,
+        ..
+    }
+    | OrderIntent::CancelOrder {
+        actor_id,
+        instrument,
+        ..
+    }
+    | OrderIntent::CancelAllForActor {
+        actor_id,
+        instrument,
+    }
+    | OrderIntent::AmendLimit {
+        actor_id,
+        instrument,
+        ..
+    } = &intent
+        && instrument.as_str().starts_with("ASTER.")
+        && let Some(slot) = engine
+            .strategy
+            .actors()
+            .iter()
+            .find(|a| a.actor.id() == actor_id && &a.instrument == instrument)
+    {
+        let marks = [slot.bid_valuation.as_ref(), slot.ask_valuation.as_ref()].map(|id| {
+            let snap = engine
+                .market_data
+                .signal_snapshot(id.unwrap_or(&slot.valuation))?;
+            match snap.value {
+                monte_signals::SignalValue::Number(v)
+                    if snap.is_valid && v.is_finite() && v > 0. =>
+                {
+                    Some(v)
+                }
+                _ => None,
+            }
+        });
+        monte_venues::aster::budget::remember(instrument, actor_id, marks);
+    }
     let traffic = match &intent {
-        OrderIntent::SubmitLimit { instrument, .. } if instrument.as_str().starts_with("ASTER.") => Traffic::Submit,
-        OrderIntent::AmendLimit { instrument, actor_id, side, price, quantity }
-            if instrument.as_str().starts_with("ASTER.") => {
+        OrderIntent::SubmitLimit { instrument, .. }
+            if instrument.as_str().starts_with("ASTER.") =>
+        {
+            Traffic::Submit
+        }
+        OrderIntent::AmendLimit {
+            instrument,
+            actor_id,
+            side,
+            price,
+            quantity,
+        } if instrument.as_str().starts_with("ASTER.") => {
             let orders = manager.resting_orders_for(actor_id, instrument);
             let old = preferred_resting_order(&orders, *side)?;
-            if *quantity < old.quantity || match side {
-                Side::Buy => *price < old.price,
-                Side::Sell => *price > old.price,
-            } { Traffic::Outward } else { Traffic::Inward }
+            if *quantity < old.quantity
+                || match side {
+                    Side::Buy => *price < old.price,
+                    Side::Sell => *price > old.price,
+                }
+            {
+                Traffic::Outward
+            } else {
+                Traffic::Inward
+            }
         }
         _ => return Some(intent),
     };
-    let allowed = reserve(traffic).unwrap_or_else(|error| {
+    let allowed = preview(traffic).unwrap_or_else(|error| {
         eprintln!("Aster budget unavailable, withholding quote: {error}");
         false
     });
     if allowed {
         Some(intent)
     } else if traffic == Traffic::Outward
-        && let OrderIntent::AmendLimit {actor_id, instrument, side, ..} = intent
+        && let OrderIntent::AmendLimit {
+            actor_id,
+            instrument,
+            side,
+            ..
+        } = intent
     {
-        Some(OrderIntent::Cancel {actor_id, instrument, side})
+        eprintln!("aster_budget outward_to_cancel instrument={instrument} side={side:?}");
+        Some(OrderIntent::Cancel {
+            actor_id,
+            instrument,
+            side,
+        })
     } else {
         None
     }

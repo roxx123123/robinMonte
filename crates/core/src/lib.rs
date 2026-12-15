@@ -184,6 +184,13 @@ pub type Timestamp = u64;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionLifecycleTimestamps {
+    /// Venue adapter request ID, scoped to one session. Distinct from the order ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<u64>,
+    /// False only when the adapter knows no network send took place.
+    /// None means unavailable, including interrupted requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_sent: Option<bool>,
     pub source_event_ts: Option<Timestamp>,
     pub feed_receive_ts: Option<Timestamp>,
     pub packet_publish_ts: Option<Timestamp>,

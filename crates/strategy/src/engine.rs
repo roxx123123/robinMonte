@@ -27,7 +27,7 @@ use std::fmt;
 
 pub struct StrategyEngine {
     /// Optional live account admission before pending orders are created.
-    pub admit_order: Option<fn(OrderIntent, &OrderManager) -> Option<OrderIntent>>,
+    pub admit_order: Option<fn(OrderIntent, &StrategyEngine) -> Option<OrderIntent>>,
     pub market_data: MarketDataEngine,
     pub strategy: StrategyRuntime,
     pub order_manager: OrderManager,
@@ -833,6 +833,7 @@ impl StrategyEngine {
         }
         if let Some(last_applied) = last_applied {
             let timestamp = last_applied.timestamp();
+            self.strategy.decision_ts = timestamp;
             // A fill is what makes every Actor re-evaluate, so it is the
             // trigger of a group that has one.
             let trigger_event = last_fill.unwrap_or(last_applied);
@@ -1016,6 +1017,7 @@ impl StrategyEngine {
     ) -> Result<StrategyEngineCycle, OrderManagerError> {
         #[cfg(feature = "profiling")]
         let cycle_start = profile_start(self.profile.enabled());
+        self.strategy.decision_ts = timestamp;
         let prior_mode = self.strategy.state.mode;
         let pnl_mark_values = self.pnl_mark_values_from(fair_values);
         let metrics = self.mark_to_pnl_mark_values(pnl_mark_values.as_ref(), timestamp);
@@ -1061,7 +1063,11 @@ impl StrategyEngine {
         }
         // Releasing the hold evaluates every Actor rather than waiting for a
         // Signal to move, which a quiet reference feed need not do soon.
+        let now = if self.strategy.live_decision_clock {
+            monte_core::wall_timestamp_ns()
+        } else { timestamp };
         let force_all = force_actor_evaluation
+            || self.strategy.actors().iter().any(|s| s.actor.quote_due(now))
             || rate_limit_released
             || side_block_released
             || self.strategy.state.mode != prior_mode
@@ -1233,6 +1239,7 @@ impl StrategyEngine {
     ) -> Result<(), OrderManagerError> {
         #[cfg(feature = "profiling")]
         let cycle_start = profile_start(self.profile.enabled());
+        self.strategy.decision_ts = timestamp;
         let notifications = signal_notifications.as_slice();
         let actor_values_changed = self
             .strategy
@@ -1280,6 +1287,7 @@ impl StrategyEngine {
     ) -> Result<(), OrderManagerError> {
         #[cfg(feature = "profiling")]
         let cycle_start = profile_start(self.profile.enabled());
+        self.strategy.decision_ts = timestamp;
         let notifications = signal_notifications.as_slice();
         if feeds_valid {
             self.collect_signal_tail_actions_from(
@@ -1596,7 +1604,7 @@ impl StrategyEngine {
                 .filter_intents(order_intents, timestamp, &self.order_manager);
         let order_intents = match self.admit_order {
             Some(admit) => order_intents.into_iter()
-                .filter_map(|intent| admit(intent, &self.order_manager)).collect(),
+                .filter_map(|intent| admit(intent, self)).collect(),
             None => order_intents,
         };
         let order_requests = self.order_manager.apply_intents(order_intents, timestamp)?;
@@ -1649,9 +1657,7 @@ impl StrategyEngine {
         books: &BTreeMap<InstrumentId, BookEvent>,
         trigger_type: ActionTriggerType,
     ) -> Vec<ActionRecord> {
-        if self.quote_breakdowns_enabled {
-            self.record_quote_breakdowns(requests, fair_values, books);
-        }
+        self.record_quote_context(requests, fair_values, books);
         #[cfg(feature = "profiling")]
         let start = profile_start(self.profile.enabled());
         let records = requests
@@ -1680,7 +1686,7 @@ impl StrategyEngine {
     /// Attach the decision-time breakdown to the order ID the manager actually
     /// created, including the child of a replace. Reverted orders lose it with
     /// the rest of their local order state.
-    fn record_quote_breakdowns(
+    fn record_quote_context(
         &mut self,
         requests: &[OrderRequest],
         fair_values: &BTreeMap<SignalId, SignalSnapshot>,
@@ -1692,6 +1698,9 @@ impl StrategyEngine {
                 OrderRequest::Replace(replace) => &replace.submit,
                 OrderRequest::Cancel(_) => continue,
             };
+            if !self.quote_breakdowns_enabled && !matches!(request, OrderRequest::Replace(_)) {
+                continue;
+            }
             if submit.time_in_force != TimeInForce::Gtc {
                 continue;
             }
@@ -1709,6 +1718,14 @@ impl StrategyEngine {
                 fair_value.clone(),
                 |id| fair_values.get(id).cloned(),
             );
+            // Bind the hold only to replacements that passed the order manager.
+            if matches!(request, OrderRequest::Replace(_)) {
+                slot.actor.record_amend(&ctx, submit.side, submit.price,
+                    &submit.internal_order_id, ctx.decision_ts);
+            }
+            if !self.quote_breakdowns_enabled {
+                continue;
+            }
             if let Some(breakdown) = slot.actor.quote_breakdown(&ctx, submit.side, submit.price) {
                 self.order_manager
                     .record_quote_breakdown(&submit.internal_order_id, breakdown);

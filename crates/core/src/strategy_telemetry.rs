@@ -43,9 +43,29 @@ pub struct QuoterSettings {
 pub struct QuoterNotionalTuning {
     pub reprice_outward_bps: f64,
     pub reprice_inward_bps: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aster_guard: Option<AsterGuard>,
     pub local: QuoterNotionalSkew,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub global: Option<QuoterGlobalNotionalSkew>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AsterGuard {
+    pub adverse_imbalance: f64,
+    pub extra_ticks: u8,
+    pub inward_hold_ms: u16,
+    #[serde(default = "one_tick")]
+    pub min_inward_ticks: u8,
+    #[serde(default)]
+    pub inward_stable_ms: u16,
+    #[serde(default)]
+    pub single_tick_wait_ms: u16,
+}
+
+fn one_tick() -> u8 {
+    1
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -133,6 +153,8 @@ pub struct QuoteBreakdown {
     pub price_grid_bps: f64,
     pub post_only_bps: f64,
     pub ladder_bps: f64,
+    #[serde(default)]
+    pub aster_guard_bps: f64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

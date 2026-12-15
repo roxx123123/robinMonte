@@ -105,6 +105,22 @@ async fn session_with_parent(
     WorkerVenue,
     tokio::sync::oneshot::Sender<()>,
 ) {
+    session_with_gate(parent,position,reduce_only,tick,minimum,None).await
+}
+
+async fn session_with_gate(
+    parent: SubmitOrderRequest,
+    position: f64,
+    reduce_only: bool,
+    tick: &str,
+    minimum: &str,
+    gate: Option<super::super::budget::Gate>,
+) -> (
+    TcpListener,
+    TcpListener,
+    WorkerVenue,
+    tokio::sync::oneshot::Sender<()>,
+) {
     let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let rest_url = format!("http://{}", http.local_addr().unwrap());
@@ -115,11 +131,12 @@ async fn session_with_parent(
             .unwrap()
             .address(),
     );
-    let rest = Rest::new(
+    let mut rest = Rest::new(
         &rest_url,
         Signer::new(&hex_data([2; 20]), &agent, &key, 1666).unwrap(),
     )
     .unwrap();
+    rest.gate=gate;
     let units = OrderUnits::from_definition(&MarketDefinition {
         schema_version: 2,
         instrument: "ASTER.TESTUSDTP".into(),
@@ -146,7 +163,8 @@ async fn session_with_parent(
                 symbol: "TESTUSDT".into(),
                 instrument: InstrumentId::from("ASTER.TESTUSDTP"),
                 units,
-                socket: connect(&stream_url).await.unwrap(),
+                socket: Some(connect(&stream_url).await.unwrap()),
+                stream_url,
                 position,
                 position_revision: 0,
                 orders: BTreeMap::from([("old-client".into(), {
@@ -161,7 +179,9 @@ async fn session_with_parent(
                 rate_limited_until: None,
             };
             wait.await.unwrap();
-            session.trade().await.unwrap();
+            // Anchor the first periodic GET five seconds after startup.
+            // Order-only assertions must not race a wall-clock boundary.
+            session.trade(0).await.unwrap();
         });
     })
     .unwrap();
@@ -184,25 +204,20 @@ async fn cancel_priority_and_private_fill_do_not_wait_for_rest_replies() {
             instrument: InstrumentId::from("ASTER.TESTUSDTP"),
             side: Side::Buy,
         };
-        venue.submit(submit("next")).unwrap();
+        let mut opposite = submit("next");
+        opposite.side = Side::Sell;
+        opposite.quantity = 2.;
+        venue.submit(opposite).unwrap();
         venue.cancel(cancel.clone()).unwrap();
         venue.cancel(cancel).unwrap();
         start.send(()).unwrap();
 
         let (first, first_line, first_form) = request(&http).await;
-        let (retry, retry_line, retry_form) = request(&http).await;
         let (next, next_line, next_form) = request(&http).await;
-        assert!(first_line.starts_with("DELETE ") && retry_line.starts_with("DELETE "));
+        assert!(first_line.starts_with("DELETE "));
         assert!(next_line.starts_with("POST "));
-        assert_eq!(form_value(&next_form, "reduceOnly"), "true");
+        assert_eq!(form_value(&next_form, "side"), "SELL");
         assert_eq!(form_value(&first_form, "origClientOrderId"), "old-client");
-        assert_eq!(form_value(&retry_form, "origClientOrderId"), "old-client");
-        assert!(
-            form_value(&first_form, "nonce").parse::<u64>().unwrap()
-                < form_value(&retry_form, "nonce").parse::<u64>().unwrap()
-        );
-
-        reply(retry, "400 Bad Request", json!({"code": -2011})).await;
         ws.send(Message::Text(
             json!({"e": "ORDER_TRADE_UPDATE", "o": {
                 "s": "TESTUSDT", "c": "old-client", "S": "BUY", "i": 7,
@@ -248,7 +263,10 @@ async fn cancel_priority_and_private_fill_do_not_wait_for_rest_replies() {
             .filter(|timing| timing.internal_order_id.as_str() == "old")
             .collect();
         assert_eq!(cancels.len(), 2);
-        assert!(cancels[0].timing.send_start_ts < cancels[1].timing.send_start_ts);
+        assert_eq!(cancels[0].timing.request_sent, Some(true));
+        assert_eq!(cancels[0].timing.request_id, Some(form_value(&first_form, "nonce").parse().unwrap()));
+        assert_eq!(cancels[1].timing.request_sent, Some(false));
+        assert_ne!(cancels[0].timing.request_id, cancels[1].timing.request_id);
 
         let mut entry = submit("entry");
         entry.side = Side::Sell;
@@ -264,6 +282,11 @@ async fn cancel_priority_and_private_fill_do_not_wait_for_rest_replies() {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
 
+        let local = venue.poll_action_lifecycle_timestamps();
+        assert_eq!(local.len(), 1);
+        assert_eq!(local[0].timing.request_sent, Some(false));
+        assert!(local[0].timing.request_id.is_some());
+        assert!(local[0].timing.send_start_ts.is_none());
         tokio::task::spawn_blocking(move || drop(venue))
             .await
             .unwrap();
@@ -548,7 +571,8 @@ async fn direction_session(
                 symbol: "TESTUSDT".into(),
                 instrument: InstrumentId::from("ASTER.TESTUSDTP"),
                 units,
-                socket: connect(&stream_url).await.unwrap(),
+                socket: Some(connect(&stream_url).await.unwrap()),
+                stream_url,
                 position: -2.0,
                 position_revision: 0,
                 orders: BTreeMap::from([("old-client".into(), {
@@ -604,7 +628,7 @@ fn run_cases(s: &mut Session) {
     assert_eq!(s.position, -2.);
 
     for (status, filled, ok) in [
-        ("NEW", "0", false),
+        ("NEW", "0", true),
         ("CANCELED", "0.5", false),
         ("CANCELED", "0", true),
     ] {
@@ -623,7 +647,12 @@ fn run_cases(s: &mut Session) {
             }),
         ));
         assert_eq!(status_result.is_ok(), ok);
-        assert_eq!(s.orders.contains_key("old-client"), !ok);
+        assert_eq!(s.orders.contains_key("old-client"), !ok || status == "NEW");
+        if status == "NEW" {
+            assert!(s.orders["old-client"].retry_cancel);
+            assert!(s.recovery_cancel().unwrap().is_some());
+            assert!(s.recovery_cancel().unwrap().is_none());
+        }
     }
     for side in [Side::Buy, Side::Sell] {
         for outward in [true, false] {
@@ -658,6 +687,7 @@ fn run_cases(s: &mut Session) {
                                         order_id: 7,
                                         update_time: None,
                                     }),
+                                    None,
                                 ))
                                 .unwrap();
                                 assert!(s.orders.contains_key("old-client"));
@@ -853,13 +883,30 @@ async fn emergency_cancel_uses_stable_id_before_inward_put_reply() {
         start.send(()).unwrap();
         let (put, line, _) = request(&http).await;
         assert!(line.starts_with("PUT "));
+        let cancel_decision = now_timestamp_ns();
         venue.cancel(stop).unwrap();
         let (delete, line, body) = request(&http).await;
         assert!(line.starts_with("DELETE "));
         assert_eq!(form_value(&body, "orderId"), "7");
         let ack = json!({"symbol":"TESTUSDT","orderId":7,"clientOrderId":"old-client"});
         reply(delete, "200 OK", ack.clone()).await;
+        tokio::time::sleep(Duration::from_millis(12)).await;
+        let mut times = venue.poll_action_lifecycle_timestamps();
         reply(put, "200 OK", ack).await;
+        while times.len() < 2 {
+            times.extend(venue.poll_action_lifecycle_timestamps());
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert_eq!(times.len(), 2);
+        assert!(times.iter().all(|r| r.internal_order_id.as_str() == "child"));
+        let put_time = times[0].timing;
+        let delete_time = times[1].timing;
+        assert_ne!(put_time.request_id, delete_time.request_id);
+        assert_eq!(put_time.request_sent, Some(true));
+        assert_eq!(delete_time.request_sent, Some(true));
+        assert!(put_time.send_start_ts.is_some_and(|t| t <= cancel_decision));
+        assert!(delete_time.send_start_ts.is_some_and(|t| t >= cancel_decision));
+        assert!(delete_time.send_done_ts.unwrap() <= put_time.send_done_ts.unwrap());
         tokio::time::sleep(Duration::from_millis(15)).await;
         assert!(venue.poll().is_empty());
         for (x,status) in [("AMENDMENT","NEW"),("CANCELED","CANCELED")] {
@@ -1145,4 +1192,422 @@ async fn partial_before_ack(side: Side, status: &str) {
     tokio::task::spawn_blocking(move || drop(venue))
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn non_json_position_throttle_cancels_then_reconciles_before_new_quotes() {
+    let dir=std::env::temp_dir().join(format!("aster-flow-{}-{}",std::process::id(),now_timestamp_ns()));
+    std::fs::create_dir(&dir).unwrap();
+    let gate=super::super::budget::Gate(dir.join("gate"));
+    let (http, socket, mut venue, start) = session_with_gate(submit("old"),-2.,true,"0.01","100",Some(gate)).await;
+    tokio::time::timeout(Duration::from_secs(24), async {
+        let mut ws = accept_async(socket.accept().await.unwrap().0).await.unwrap();
+        start.send(()).unwrap();
+        let event = |status: &str| Message::Text(json!({"e":"ORDER_TRADE_UPDATE","o":{
+            "s":"TESTUSDT","c":"old-client","S":"BUY","i":7,
+            "X":status,"x":status,"z":"0","T":1234
+        }}).to_string().into());
+        ws.send(event("NEW")).await.unwrap();
+        let (mut query, line, _) = request(&http).await;
+        assert!(line.starts_with("GET /fapi/v3/positionRisk?"));
+        let started=Instant::now();
+        query.write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+        let (cancel, line, form) = request(&http).await;
+        assert!(line.starts_with("DELETE "));
+        assert_eq!(form_value(&form, "orderId"), "7");
+        assert!(started.elapsed()>=Duration::from_secs(1));
+        let retry=Instant::now();
+        // A throttled cleanup DELETE is retried on the same exchange order.
+        reply(cancel, "429 Too Many Requests", json!({"code": -1003})).await;
+        let (cancel, line, form) = request(&http).await;
+        assert!(line.starts_with("DELETE "));
+        assert_eq!(form_value(&form, "orderId"), "7");
+        assert!(retry.elapsed()>=Duration::from_secs(2));
+        let ack = json!({"symbol":"TESTUSDT","clientOrderId":"old-client","orderId":7});
+        reply(cancel, "200 OK", ack).await;
+        ws.send(event("CANCELED")).await.unwrap();
+        venue.submit(submit("blocked")).unwrap();
+        let (query, line, _) = request(&http).await;
+        assert!(line.starts_with("GET /fapi/v3/positionRisk?"));
+        let events = venue.poll();
+        assert!(events.iter().any(|e| matches!(e, OrderEvent::Expired { .. })));
+        assert!(events.iter().any(|e| matches!(e, OrderEvent::Rejected { reason: RejectReason::LocalDeferred(_), .. })));
+        reply(query, "200 OK", json!([{"symbol":"TESTUSDT","positionSide":"BOTH","positionAmt":"-2"}])).await;
+        let (open,line,_)=loop {
+            let (stream,line,form)=request(&http).await;
+            if !line.starts_with("GET /fapi/v3/positionRisk?"){break (stream,line,form)}
+            reply(stream,"200 OK",json!([{"symbol":"TESTUSDT","positionSide":"BOTH","positionAmt":"-2"}])).await;
+        };
+        assert!(line.starts_with("GET /fapi/v3/openOrders?"));
+        reply(open, "200 OK", json!([])).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        venue.submit(submit("fresh")).unwrap();
+        let (post, line, form) = request(&http).await;
+        assert!(line.starts_with("POST "));
+        reply(post, "200 OK", json!({"symbol":"TESTUSDT","clientOrderId":form_value(&form,"newClientOrderId"),"orderId":8})).await;
+        while venue.poll().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        drop(venue);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }).await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn reset_reconnects_and_reconciles_without_replaying_quotes() {
+    recover_private_stream(true).await;
+}
+
+#[tokio::test]
+async fn missing_order_update_reconnects_and_reconciles() {
+    recover_private_stream(false).await;
+}
+
+async fn recover_private_stream(reset: bool) {
+    let (http, socket, mut venue, start) = test_session(1.).await;
+    tokio::time::timeout(Duration::from_secs(32), async {
+        let mut old = Some(accept_async(socket.accept().await.unwrap().0).await.unwrap());
+        start.send(()).unwrap();
+        if reset {
+            drop(old.take());
+        }
+        let position = json!([{"symbol":"TESTUSDT","positionSide":"BOTH","positionAmt":"-2"}]);
+        let ack = json!({"symbol":"TESTUSDT","clientOrderId":"old-client","orderId":7});
+        let mut connected = false;
+        let mut canceled = false;
+        let mut verified = false;
+        let mut matched = false;
+        let mut attempts = 0;
+        let mut reader = None;
+        loop {
+            let (stream, line, form) = request(&http).await;
+            if line.starts_with("DELETE /fapi/v3/order?") || line.starts_with("DELETE /fapi/v3/order ") {
+                assert_eq!(form_value(&form,"orderId"), "7");
+                assert!(!canceled);
+                canceled = true;
+                reply(stream, "200 OK", ack.clone()).await;
+                venue.submit(submit("stale")).unwrap();
+            } else if line.starts_with("POST /fapi/v3/listenKey") {
+                assert!(canceled);
+                attempts += 1;
+                if reset && attempts == 1 {
+                    reply(stream, "503 Service Unavailable", json!({})).await;
+                    continue;
+                }
+                reply(stream, "200 OK", json!({"listenKey":"fresh-key"})).await;
+                let mut ws = accept_async(socket.accept().await.unwrap().0).await.unwrap();
+                reader = Some(tokio::spawn(async move {
+                    while let Some(Ok(message)) = ws.next().await {
+                        if let Message::Ping(data) = message {
+                            ws.send(Message::Pong(data)).await.unwrap();
+                        }
+                    }
+                }));
+                connected = true;
+            } else if line.starts_with("GET /fapi/v3/order?") {
+                assert!(canceled);
+                let mut state = ack.clone();
+                state["status"] = json!("CANCELED");
+                state["executedQty"] = json!("0");
+                reply(stream, "200 OK", state).await;
+                verified = true;
+            } else if line.starts_with("GET /fapi/v3/positionRisk?") {
+                if canceled {
+                    assert!(connected && verified);
+                    matched = true;
+                }
+                reply(stream, "200 OK", position.clone()).await;
+            } else if line.starts_with("GET /fapi/v3/openOrders?") {
+                assert!(matched);
+                let events = venue.poll();
+                assert!(events.iter().any(|e| matches!(e, OrderEvent::Expired { .. })));
+                assert!(events.iter().any(|e| matches!(e, OrderEvent::Rejected { reason: RejectReason::LocalDeferred(_), .. })));
+                reply(stream, "200 OK", json!([])).await;
+                break;
+            } else {
+                panic!("unexpected request before reconciling");
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        venue.submit(submit("fresh")).unwrap();
+        let (post, line, form) = request(&http).await;
+        assert!(line.starts_with("POST /fapi/v3/order"));
+        reply(post, "200 OK", json!({"symbol":"TESTUSDT","clientOrderId":form_value(&form,"newClientOrderId"),"orderId":8})).await;
+        loop {
+            if venue.poll().iter().any(|e| matches!(e, OrderEvent::Accepted {internal_order_id,..} if internal_order_id.as_str()=="fresh")) {break;}
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        drop(venue);
+        reader.unwrap().abort();
+    }).await.unwrap();
+}
+
+#[test]
+fn queued_successor_waits_for_its_parent_even_after_stream_acks() {
+    // Two private acknowledgements arrived while both PUT replies are outstanding.
+    let mut order = Order::new(submit("old"), 7);
+    order.puts = 2;
+    let mut orders = BTreeMap::from([("client".to_owned(), order)]);
+    let head = amend();
+    let mut tail = amend();
+    tail.cancel.internal_order_id = head.submit.internal_order_id.clone();
+    tail.submit.internal_order_id = "tail".into();
+    tail.submit.price = 97.;
+    let mut queue = VecDeque::from([
+        WorkerCommand::Replace(head.clone()),
+        WorkerCommand::Replace(tail.clone()),
+    ]);
+    assert_eq!(command_index(&queue, 2, &orders), None);
+    queue.push_back(WorkerCommand::Submit(submit("other")));
+    assert_eq!(command_index(&queue, 2, &orders), Some(2));
+    queue.pop_back();
+    orders.get_mut("client").unwrap().puts = 1;
+    assert_eq!(command_index(&queue, 1, &orders), Some(0));
+    queue.pop_front();
+    let order = orders.get_mut("client").unwrap();
+    order.amend = Some(head);
+    order.puts = 2;
+    assert_eq!(command_index(&queue, 2, &orders), None);
+    orders.get_mut("client").unwrap().puts = 1;
+    assert_eq!(command_index(&queue, 1, &orders), Some(0));
+}
+
+#[tokio::test]
+async fn early_private_acks_keep_four_amends_ordered_on_loopback() {
+    tokio::time::timeout(Duration::from_secs(5), exercise_early_acks())
+        .await
+        .unwrap();
+}
+
+async fn exercise_early_acks() {
+    let (http, socket, mut venue, start) = test_session(1.).await;
+    let mut ws = accept_async(socket.accept().await.unwrap().0)
+        .await
+        .unwrap();
+    let change = |parent: &str, child: &str, price| {
+        let mut c = amend();
+        c.cancel.internal_order_id = InternalOrderId::from(parent);
+        c.submit.internal_order_id = InternalOrderId::from(child);
+        c.submit.price = price;
+        c
+    };
+    let frame = |price: &str| {
+        Message::Text(
+            json!({"e":"ORDER_TRADE_UPDATE","o":{
+        "s":"TESTUSDT","c":"old-client","i":7,"S":"BUY","x":"AMENDMENT","X":"NEW",
+        "p":price,"q":"1","f":"GTX","z":"0","T":1234}})
+            .to_string()
+            .into(),
+        )
+    };
+    let ack = json!({"symbol":"TESTUSDT","orderId":7,"clientOrderId":"old-client"});
+    venue.replace(change("old", "a", 98.)).unwrap();
+    venue.replace(change("a", "b", 97.)).unwrap();
+    start.send(()).unwrap();
+    let (first, _, _) = request(&http).await;
+    let (second, _, _) = request(&http).await;
+    for price in ["98", "97"] {
+        ws.send(frame(price)).await.unwrap();
+    }
+    let mut events = vec![];
+    while events.len() < 4 {
+        events.extend(venue.poll());
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    venue.replace(change("b", "c", 96.)).unwrap();
+    venue.replace(change("c", "d", 95.)).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(25), http.accept())
+            .await
+            .is_err()
+    );
+    reply(second, "200 OK", ack.clone()).await;
+    let (third, line, body) = request(&http).await;
+    assert!(line.starts_with("PUT "));
+    assert_eq!(form_value(&body, "price"), "96");
+    reply(first, "200 OK", ack.clone()).await;
+    let (fourth, line, body) = request(&http).await;
+    assert!(line.starts_with("PUT "));
+    assert_eq!(form_value(&body, "price"), "95");
+    for price in ["96", "95"] {
+        ws.send(frame(price)).await.unwrap();
+    }
+    reply(fourth, "200 OK", ack.clone()).await;
+    reply(third, "200 OK", ack).await;
+    let mut ids = std::collections::BTreeSet::new();
+    while events.len() < 8 || ids.len() < 4 {
+        events.extend(venue.poll());
+        for t in venue.poll_action_lifecycle_timestamps() {
+            assert_eq!(t.timing.request_sent, Some(true));
+            assert!(ids.insert(t.timing.request_id.unwrap()));
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert_eq!(events.len(), 8);
+    assert!(
+        matches!(events.last(),Some(OrderEvent::Accepted{internal_order_id,..}) if internal_order_id.as_str()=="d")
+    );
+    tokio::task::spawn_blocking(move || drop(venue))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn rejected_cancel_has_real_send_times_and_its_own_id() {
+    tokio::time::timeout(Duration::from_secs(4), async {
+        let (http, socket, mut venue, start) = test_session(1.).await;
+        let mut ws = accept_async(socket.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        venue.cancel(amend().cancel).unwrap();
+        start.send(()).unwrap();
+        let (stream, line, body) = request(&http).await;
+        assert!(line.starts_with("DELETE "));
+        let id = form_value(&body, "nonce").parse::<u64>().unwrap();
+        reply(stream, "429 Too Many Requests", json!({"code":-1003})).await;
+        let mut events = vec![];
+        let mut times = vec![];
+        while times.is_empty() {
+            events.extend(venue.poll());
+            times.extend(venue.poll_action_lifecycle_timestamps());
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(events.is_empty());
+        venue.cancel(amend().cancel).unwrap();
+        let (retry,line,body)=request(&http).await;
+        assert!(line.starts_with("DELETE "));
+        assert_eq!(form_value(&body,"orderId"),"7");
+        assert_ne!(form_value(&body,"nonce"),id.to_string());
+        ws.send(Message::Text(json!({"e":"ORDER_TRADE_UPDATE","o":{
+            "s":"TESTUSDT","c":"old-client","S":"BUY","i":7,
+            "X":"CANCELED","x":"CANCELED","z":"0","T":1234
+        }}).to_string().into())).await.unwrap();
+        while events.is_empty() {
+            events.extend(venue.poll());
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(matches!(events.as_slice(),[OrderEvent::CancelAccepted { .. }]));
+        reply(retry,"429 Too Many Requests",json!({})).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(1100);
+        while let Ok((stream,line,_)) = tokio::time::timeout_at(deadline,request(&http)).await {
+            assert!(line.starts_with("GET /fapi/v3/positionRisk?"));
+            reply(stream,"200 OK",json!([{"symbol":"TESTUSDT","positionSide":"BOTH","positionAmt":"-2"}])).await;
+        }
+        assert_eq!(times.len(), 1);
+        let timing = times[0].timing;
+        assert_eq!(timing.request_id, Some(id));
+        assert_eq!(timing.request_sent, Some(true));
+        assert!(timing.send_done_ts.unwrap() >= timing.send_start_ts.unwrap());
+        tokio::task::spawn_blocking(move || drop(venue))
+            .await
+            .unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn risk_priority_preserves_dependencies_and_ages_waiters() {
+    let mut normal=Order::new(submit("old"),7);
+    normal.reduce_only=true;
+    normal.request.actor_id=ActorId::from("Quoter:priority");
+    let mut crossed=Order::new(submit("crossed"),8);
+    crossed.request.actor_id=normal.request.actor_id.clone();
+    crossed.request.price=101.;
+    crossed.reduce_only=true;
+    super::super::budget::remember(&normal.request.instrument,&normal.request.actor_id,[Some(100.),Some(102.)]);
+    assert!(!urgent(&normal) && urgent(&crossed));
+    let orders=BTreeMap::from([("one".to_owned(),normal),("two".to_owned(),crossed)]);
+    let mut c=amend().cancel;
+    c.timestamp=now_timestamp_ns();
+    let mut other=c.clone();
+    other.internal_order_id="crossed".into();
+    let mut queue=VecDeque::from([WorkerCommand::Submit(submit("new")),WorkerCommand::Replace(amend())]);
+    assert_eq!(command_index(&queue,0,&orders),Some(1));
+    queue.push_back(WorkerCommand::Cancel(c.clone()));
+    assert_eq!(command_index(&queue,0,&orders),Some(2));
+    queue.push_back(WorkerCommand::Cancel(other));
+    assert_eq!(command_index(&queue,0,&orders),Some(3));
+    c.timestamp-=600_000_000;
+    queue[2]=WorkerCommand::Cancel(c);
+    assert_eq!(command_index(&queue,0,&orders),Some(2));
+}
+
+#[tokio::test]
+async fn real_gate_blocks_after_empty_429_and_persists_418() {
+    let dir=std::env::temp_dir().join(format!("gate-http-{}-{}",std::process::id(),now_timestamp_ns()));
+    std::fs::create_dir(&dir).unwrap();
+    let http=TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let key=hex_data([1;32]);
+    let agent=hex_data(EvmLocalSigner::from_private_key_hex(&key).unwrap().address());
+    let mut rest=Rest::new(&format!("http://{}",http.local_addr().unwrap()),
+        Signer::new(&hex_data([2;20]),&agent,&key,1666).unwrap()).unwrap();
+    rest.gate=Some(super::super::budget::Gate(dir.join("gate")));
+    let send=||async {
+        let mut t=ActionLifecycleTimestamps::default();
+        let result=rest.request::<Value>(Method::DELETE,ORDER_PATH,&[],rest.signer.next_nonce().unwrap(),&mut t).await;
+        (result,t.send_start_ts.is_some())
+    };
+    let server=async {
+        let (mut s,_,_)=request(&http).await;
+        s.write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 2\r\nX-MBX-USED-WEIGHT-1M: 2345\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+    };
+    let ((first,sent),())=tokio::join!(send(),server);
+    assert!(sent && first.unwrap_err().throttle()==Some(Duration::from_secs(2)));
+    assert!(matches!(send().await,(Err(RestError::Cooldown(d)),false) if d>Duration::from_secs(1)));
+    tokio::time::sleep(Duration::from_millis(2050)).await;
+    let ((result,sent),())=tokio::join!(send(),async {
+        let (s,_,_)=request(&http).await;
+        reply(s,"418 Banned",json!({})).await;
+    });
+    assert!(sent && result.is_err());
+    assert!(matches!(send().await,(Err(RestError::Cooldown(d)),false) if d==Duration::from_secs(60)));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn unresolved_cancel_blocks_same_side_even_after_delete_ack() {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let (http, socket, mut venue, start) = test_session(1.).await;
+        let _ws = accept_async(socket.accept().await.unwrap().0).await.unwrap();
+        venue.cancel(amend().cancel).unwrap();
+        start.send(()).unwrap();
+        let (stream,line,_) = request(&http).await;
+        assert!(line.starts_with("DELETE "));
+        reply(stream,"200 OK",json!({"symbol":"TESTUSDT","orderId":7,"clientOrderId":"old-client"})).await;
+        while venue.poll_action_lifecycle_timestamps().is_empty() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        venue.cancel(amend().cancel).unwrap();
+        venue.submit(submit("blocked")).unwrap();
+        let mut times=vec![];
+        let mut events=vec![];
+        while times.len()<2 || events.is_empty() {
+            times.extend(venue.poll_action_lifecycle_timestamps());
+            events.extend(venue.poll());
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(times.iter().all(|t| t.timing.request_sent==Some(false)));
+        assert!(matches!(events.as_slice(),[OrderEvent::Rejected{reason: RejectReason::LocalDeferred(_),..}]));
+        assert!(tokio::time::timeout(Duration::from_millis(30),http.accept()).await.is_err());
+        tokio::task::spawn_blocking(move || drop(venue)).await.unwrap();
+    }).await.unwrap();
+}
+
+#[test]
+fn local_gate_is_distinct_from_remote_throttling() {
+    assert!(matches!(
+        reject_reason(RestError::Cooldown(Duration::from_millis(200))),
+        RejectReason::LocalDeferred(_)
+    ));
+    for (status, code) in [(429, None), (418, None), (400, Some(-1003)), (400, Some(-1015))] {
+        let error = RestError::Rejected {
+            status: reqwest::StatusCode::from_u16(status).unwrap(),
+            code,
+            message: None,
+            retry_after: None,
+        };
+        assert!(matches!(reject_reason(error), RejectReason::RateLimited(_)));
+    }
 }

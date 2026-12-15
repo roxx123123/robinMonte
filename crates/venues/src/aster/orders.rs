@@ -44,6 +44,7 @@ pub(super) struct Order {
     pub(super) cancel_requested: bool,
     pub(super) cancels_in_flight: usize,
     pub(super) cancel_needs_update: bool,
+    pub(super) retry_cancel: bool,
     pub(super) checking_cancel: bool,
     pub(super) reduce_only: bool,
     pub(super) amend: Option<monte_execution::ReplaceOrderRequest>,
@@ -53,6 +54,8 @@ pub(super) struct Order {
     pub(super) deferred: Vec<String>,
     // A single pending PUT can still be confirmed while DELETE is in flight.
     pub(super) emergency_cancel: bool,
+    // Worker-initiated cancels have no matching strategy cancel request.
+    pub(super) position_guard_cancel: bool,
     // Ambiguous exchange order. Keep the original ID reserved until terminal proof.
     pub(super) recovering: bool,
     pub(super) deferred_deadline: Option<Instant>,
@@ -72,6 +75,7 @@ impl Order {
             cancels_in_flight: 0,
             cancel_needs_update: false,
             checking_cancel: false,
+            retry_cancel: false,
             reduce_only: false,
             amend: None,
             next_amend: None,
@@ -79,6 +83,7 @@ impl Order {
             puts: 0,
             deferred: Vec::new(),
             emergency_cancel: false,
+            position_guard_cancel: false,
             recovering: false,
             deferred_deadline: None,
             amend_count: 0,
@@ -163,7 +168,17 @@ impl Order {
             self.cancel_requested = true;
             self.waiting_for = Some(Instant::now());
         }
+        self.retry_cancel = false;
         self.cancels_in_flight += 1;
+    }
+
+    // A throttle is not a definitive cancellation outcome. Keep the original
+    // intent pending until the stable venue ID has a terminal update.
+    pub(super) fn defer_cancel(&mut self) {
+        self.cancels_in_flight -= 1;
+        self.cancel_requested = true;
+        self.retry_cancel = true;
+        self.waiting_for = Some(Instant::now());
     }
 
     /// Whether an unambiguous failure can release PendingCancel. A successful
@@ -302,7 +317,7 @@ impl Order {
                 Ok(false)
             }
             "FILLED" if received_trade => Ok(true),
-            "CANCELED" if self.cancel_requested => {
+            "CANCELED" if self.cancel_requested && !self.position_guard_cancel => {
                 output.emit(at.event(OrderEvent::CancelAccepted {
                     timestamp,
                     internal_order_id,
@@ -322,6 +337,20 @@ impl Order {
         }
     }
 
+    pub(super) fn still_open(&mut self, status: &str, cumulative: &str) -> Result<bool, String> {
+        if !matches!(status, "NEW" | "PARTIALLY_FILLED") {
+            return Ok(false);
+        }
+        if (number(cumulative)? - self.filled).abs() > 1e-9 {
+            return Err("Aster open order has unreported fills".into());
+        }
+        self.cancel_needs_update = false;
+        self.checking_cancel = false;
+        self.retry_cancel = true;
+        self.waiting_for = Some(Instant::now());
+        Ok(true)
+    }
+
     pub(super) fn reconcile_cancel(
         &self,
         status: &str,
@@ -336,12 +365,12 @@ impl Order {
         let internal_order_id = self.request.internal_order_id.clone();
         let timestamp = at.timestamp();
         let event = match status {
-            "CANCELED" => OrderEvent::CancelAccepted {
+            "CANCELED" if !self.position_guard_cancel => OrderEvent::CancelAccepted {
                 timestamp,
                 internal_order_id,
                 transaction_hash: None,
             },
-            "EXPIRED" | "EXPIRED_IN_MATCH" => OrderEvent::Expired {
+            "CANCELED" | "EXPIRED" | "EXPIRED_IN_MATCH" => OrderEvent::Expired {
                 timestamp,
                 internal_order_id,
                 transaction_hash: None,

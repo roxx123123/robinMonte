@@ -123,13 +123,18 @@ let hoverDetail = null;
 let logStrategyId = initialStrategyId(URL_PARAM_LOG);
 let logLines = [];
 let logRequestToken = 0;
-let chartStrategyId = initialStrategyId(URL_PARAM_CHART);
+const chartStrategyIds = new Set(initialLayoutParams.getAll(URL_PARAM_CHART).filter(Boolean)
+  .map(value => "Strategy:" + strategyDisplayName(value)));
 /// The open chart's run: the server's sampled history, then statuses
 /// sampled here at the same interval. `null` while it loads.
 let chartHistory = null;
+const individualHistories = new Map();
+const chartFailures = new Set();
+let chartRange = null;
 /// The newest status since the last sampled point, so the lines reach "now".
 let chartLatest = null;
-let chartRequestToken = 0;
+let chartRequest = null;
+let nextFullRefresh = 0;
 let chartRenderTimer = null;
 let chartHover = null;
 let strategySort = initialSort(URL_PARAM_SORT);
@@ -157,7 +162,6 @@ const els = {
   chartViewer: document.getElementById("chart-viewer"),
   chartTitle: document.getElementById("chart-title"),
   chartBody: document.getElementById("chart-body"),
-  chartClose: document.getElementById("chart-close"),
   available: document.getElementById("available"),
   ladders: document.getElementById("ladders"),
   statusText: document.getElementById("status-text"),
@@ -246,7 +250,8 @@ function updateStrategiesTooltip() {
 updateStrategiesTooltip();
 const marketsPanel = document.getElementById("markets-panel");
 marketsPanel.open = initialLayoutParams.get("ladders") !== "collapsed";
-for (const panel of [els.strategiesPanel, marketsPanel]) {
+els.chartViewer.open = initialLayoutParams.get("charts") !== "collapsed";
+for (const panel of [els.strategiesPanel, els.chartViewer, marketsPanel]) {
   panel.querySelector("summary").addEventListener("mousedown", event => {
     // Repeated toggles should not select words or paragraphs; dragging still can.
     if (event.button === 0 && event.detail > 1) event.preventDefault();
@@ -264,7 +269,6 @@ els.strategiesPanel.addEventListener("toggle", () => {
 
 const strategyDivider = document.getElementById("strategy-divider");
 const strategyGridScroll = document.getElementById("strategy-grid-scroll");
-let strategyResize = null;
 let preferredStrategyHeight = Math.max(0, parseInt(initialLayoutParams.get("strategy-height"), 10) || 0);
 
 function strategyHeightLimit() {
@@ -286,39 +290,45 @@ function updateStrategyDivider() {
   strategyDivider.setAttribute("aria-valuenow", String(Math.round(strategyGridScroll.getBoundingClientRect().height)));
 }
 
-strategyDivider.addEventListener("pointerdown", event => {
-  if (event.button !== 0) return;
-  event.preventDefault();
-  strategyDivider.focus();
-  strategyResize = { pointerId: event.pointerId, y: event.clientY, height: strategyGridScroll.getBoundingClientRect().height };
-  strategyDivider.setPointerCapture(event.pointerId);
-  document.body.classList.add("resizing-strategies");
-});
-strategyDivider.addEventListener("pointermove", event => {
-  if (strategyResize?.pointerId !== event.pointerId) return;
-  preferredStrategyHeight = setStrategyHeight(strategyResize.height + event.clientY - strategyResize.y);
-});
-function finishStrategyResize(event) {
-  if (strategyResize?.pointerId !== event.pointerId) return;
-  strategyResize = null;
-  document.body.classList.remove("resizing-strategies");
-  if (strategyDivider.hasPointerCapture(event.pointerId)) strategyDivider.releasePointerCapture(event.pointerId);
+function bindHeightDivider(divider, getHeight, resize, rows = () => 1) {
+  let drag = null;
+  divider.addEventListener("pointerdown", event => {
+    if (event.button !== 0 || drag) return;
+    event.preventDefault();
+    divider.focus({ preventScroll: true });
+    drag = { pointerId: event.pointerId, y: event.clientY, height: getHeight(), rows: rows() };
+    divider.setPointerCapture(event.pointerId);
+    divider.classList.add("resizing");
+  });
+  divider.addEventListener("pointermove", event => {
+    if (drag?.pointerId !== event.pointerId) return;
+    resize(drag.height + (event.clientY - drag.y) / drag.rows);
+  });
+  function finish(event) {
+    if (drag?.pointerId !== event.pointerId) return;
+    drag = null;
+    divider.classList.remove("resizing");
+    if (divider.hasPointerCapture(event.pointerId)) divider.releasePointerCapture(event.pointerId);
+  }
+  for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) divider.addEventListener(type, finish);
+  divider.addEventListener("dblclick", () => resize(null));
+  divider.addEventListener("keydown", event => {
+    if (!["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) return;
+    event.preventDefault();
+    resize(event.key === "Home" ? Number(divider.getAttribute("aria-valuemin"))
+      : event.key === "End" ? Number(divider.getAttribute("aria-valuemax"))
+      : getHeight() + (event.key === "ArrowDown" ? 20 : -20));
+  });
 }
-strategyDivider.addEventListener("pointerup", finishStrategyResize);
-strategyDivider.addEventListener("pointercancel", finishStrategyResize);
-strategyDivider.addEventListener("lostpointercapture", finishStrategyResize);
-strategyDivider.addEventListener("dblclick", () => {
+
+bindHeightDivider(strategyDivider, () => strategyGridScroll.getBoundingClientRect().height, height => {
+  if (height != null) {
+    preferredStrategyHeight = setStrategyHeight(height);
+    return;
+  }
   preferredStrategyHeight = 0;
   els.strategiesPanel.style.removeProperty("--strategy-table-height");
   updateStrategyDivider();
-});
-strategyDivider.addEventListener("keydown", event => {
-  if (!["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) return;
-  event.preventDefault();
-  const height = strategyGridScroll.getBoundingClientRect().height;
-  preferredStrategyHeight = setStrategyHeight(
-    event.key === "Home" ? 80 : event.key === "End" ? strategyHeightLimit()
-      : height + (event.key === "ArrowDown" ? 20 : -20));
 });
 new ResizeObserver(updateStrategyDivider).observe(strategyGridScroll);
 window.addEventListener("resize", () => {
@@ -334,9 +344,8 @@ els.logFollow.addEventListener("change", () => {
 });
 
 function updatePanelVisibility() {
-  document.getElementById("strategy-panels").hidden = !logStrategyId && !chartStrategyId;
+  document.getElementById("strategy-panels").hidden = !logStrategyId;
   els.logViewer.hidden = !logStrategyId;
-  els.chartViewer.hidden = !chartStrategyId;
 }
 
 const bookRefresh = document.getElementById("book-refresh");
@@ -879,16 +888,20 @@ function applySnapshot(snapshot) {
       feeds.set(book.instrument, { instrument: book.instrument, feed_id: book.instrument, channel: "default" });
     }
   }
+  const previousStrategyCount = strategies.size;
   for (const strategy of snapshot.strategies || []) {
     if (shouldApplyStrategyStatus(strategies.get(strategy.strategy_id), strategy)) {
       strategies.set(strategy.strategy_id, strategy);
       rememberQuoteDistances(strategy);
-      if (strategy.strategy_id === chartStrategyId) appendChartStatus(strategy);
+      if (chartStrategyIds.size === 1 && chartStrategyIds.has(strategy.strategy_id)) appendChartStatus(strategy);
       for (const instrument of strategyInstruments(strategy)) {
         if (!feeds.has(instrument)) feeds.set(instrument, { instrument, feed_id: instrument });
       }
       syncStrategyDraft(strategy);
     }
+  }
+  if (strategies.size !== previousStrategyCount && els.chartViewer.open) {
+    loadChartHistory();
   }
   syncLadderSubscriptions();
   updateFairValueMidpointEmas(performance.now());
@@ -1287,7 +1300,7 @@ function renderStrategyRow(strategy) {
           ? `<button type="button" data-strategy-id="${id}" data-strategy-action="restart-process" title="Restart the strategy process and reload the venue position"${controlsDisabled ? " disabled" : ""}${strategyControlPending(feedback, "restart-process")}>Restart</button>` : ""}
         <button type="button" class="${detailsOpen ? "active" : ""}" data-strategy-id="${id}" data-strategy-action="details" aria-label="Details" title="Details" aria-expanded="${detailsOpen}"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v6"/><circle cx="12" cy="7" r="1" fill="currentColor" stroke="none"/></svg></button>
         <button type="button" class="${laddersVisible ? "active" : ""}" aria-label="Ladder" aria-pressed="${laddersVisible}" data-strategy-id="${id}" data-strategy-action="ladder" title="Ladder"${instruments.length > 0 ? "" : " disabled"}><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24"><path fill="var(--ask)" d="M13 2h9v2h-9zM13 6h7v2h-7zM13 10h5v2h-5z"/><path fill="var(--bid)" d="M6 13h5v2H6zM4 17h7v2H4zM2 21h9v2H2z"/></svg></button>
-        <button type="button" class="${strategy.strategy_id === chartStrategyId ? "active" : ""}" aria-label="Chart" aria-pressed="${strategy.strategy_id === chartStrategyId}" data-strategy-id="${id}" data-strategy-action="chart" title="Chart"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18M6 16l5-6 4 3 6-8"/></svg></button>
+        <button type="button" class="${chartStrategyIds.has(strategy.strategy_id) ? "active" : ""}" aria-label="Chart" aria-pressed="${chartStrategyIds.has(strategy.strategy_id)}" data-strategy-id="${id}" data-strategy-action="chart" title="Chart"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18M6 16l5-6 4 3 6-8"/></svg></button>
       </div>
       ${!detailsOpen || feedback?.action === "restart-process" || STRATEGY_MODE_ACTIONS.some(([action]) => action === feedback?.action)
         ? renderStrategyControlFeedback(feedback) : ""}
@@ -1561,149 +1574,171 @@ async function loadLogHistory() {
   }
 }
 
-/// Pressing Chart on the strategy already charted closes the chart.
-async function selectChartStrategy(strategyId) {
-  chartStrategyId = strategyId === chartStrategyId ? "" : strategyId;
-  archiveEnd = null;
-  fillCursors = [];
-  document.getElementById("history-controls").hidden = true;
-  document.getElementById("history-fills").hidden = true;
-  chartHistory = null;
-  chartLatest = null;
-  chartHover = null;
-  chartRequestToken += 1;
-  syncUrlParams();
-  updatePanelVisibility();
-  renderStrategyPanel({ force: true });
-  renderChartPanel();
-  await loadChartHistory();
-}
-
 let archiveEnd = null;
-let fillCursors = [];
+const newerChartPages = [];
 const historyEl = id => document.getElementById(id);
 const chartWindow = () => historyEl("history-hours").value;
 const windowHours = { "6h": 6, "24h": 24, "3d": 72, "7d": 168, "30d": 720 };
+if ([...historyEl("history-hours").options].some(o => o.value === initialLayoutParams.get("chart-window"))) {
+  historyEl("history-hours").value = initialLayoutParams.get("chart-window");
+}
 
-function resetFillPage() {
-  fillCursors = [];
+function updateChartTitle() {
+  els.chartTitle.title = [...chartStrategyIds].map(strategyDisplayName).join(", ");
+  els.chartTitle.textContent = chartStrategyIds.size === 1
+    ? strategyDisplayName([...chartStrategyIds][0]) : chartStrategyIds.size ? `${chartStrategyIds.size} selected` : "";
+}
+
+function selectChartStrategy(strategyId) {
+  if (!chartStrategyIds.delete(strategyId)) chartStrategyIds.add(strategyId);
+  chartHover = null;
+  updateChartTitle();
+  renderStrategyPanel({ force: true });
+  els.chartViewer.open = true;
+  syncUrlParams();
+  refreshSelectedChart();
+  renderChartPanel();
   loadChartHistory();
 }
 
-historyEl("history-hours").onchange = () => { archiveEnd = null; resetFillPage(); };
+function cancelChartLoad() {
+  chartRequest?.abort();
+  chartRequest = null;
+}
+
+function resetChart() {
+  individualHistories.clear();
+  chartFailures.clear();
+  chartRange = null;
+  cancelChartLoad();
+  chartHistory = chartLatest = chartHover = null;
+  historyEl("chart-notice").hidden = true;
+
+  historyEl("history-older").disabled = historyEl("history-newer").disabled = true;
+  historyEl("history-dates").textContent = "";
+  syncUrlParams();
+  renderChartPanel();
+  loadChartHistory();
+}
+
+els.chartViewer.addEventListener("toggle", () => {
+  els.chartViewer.querySelector("summary").title = els.chartViewer.open ? "Collapse charts" : "Expand charts";
+  syncUrlParams();
+  if (els.chartViewer.open) {
+    renderChartPanel();
+    loadChartHistory();
+  } else cancelChartLoad();
+});
+historyEl("history-hours").onchange = () => {
+  newerChartPages.length = 0;
+  archiveEnd = null;
+  resetChart();
+};
 historyEl("history-older").onclick = () => {
-  archiveEnd = Math.ceil(chartHistory.start / 1e6);
-  resetFillPage();
+  newerChartPages.push(archiveEnd);
+  archiveEnd = Math.ceil(chartRange.start / 1e6);
+  resetChart();
 };
 historyEl("history-newer").onclick = () => {
-  const next = archiveEnd + windowHours[chartWindow()] * 3600000;
-  archiveEnd = next >= chartHistory.latest / 1e6 ? null : next;
-  resetFillPage();
+  archiveEnd = newerChartPages.pop() ?? null;
+  resetChart();
 };
-historyEl("fills-older").onclick = () => {
-  fillCursors.push(chartHistory.fills.at(-1).key);
-  loadChartHistory();
-};
-historyEl("fills-newer").onclick = () => { fillCursors.pop(); loadChartHistory(); };
-historyEl("history-fill").onchange = renderArchivedFill;
-
-function updateOptions(select, options) {
-  if (select.dataset.options === options) return;
-  const previous = select.value;
-  select.innerHTML = options;
-  select.dataset.options = options;
-  if ([...select.options].some(option => option.value === previous)) select.value = previous;
-}
 
 function renderArchiveControls(data) {
   historyEl("history-controls").hidden = false;
   const timed = Object.hasOwn(windowHours, data.window);
   historyEl("history-older").disabled = !timed || !data.start || data.start <= data.earliest;
-  historyEl("history-newer").disabled = !timed || archiveEnd == null || data.end >= data.latest;
+  historyEl("history-newer").disabled = !timed || !newerChartPages.length;
   historyEl("history-dates").textContent = data.start
     ? projectTimestamp(data.start / 1e6) + " – " + projectTimestamp(data.end / 1e6) + " UTC+8" : "";
-  historyEl("history-fills").hidden = false;
-  historyEl("fills-newer").disabled = !fillCursors.length;
-  historyEl("fills-older").disabled = !data.more_fills;
-  updateOptions(historyEl("history-fill"), data.fills.map(f =>
-    `<option value="${f.key}">${projectTimestamp(f.applied_ts / 1e6)} · ${f.signed_qty > 0 ? "Buy" : "Sell"} · #${f.seq}</option>`).join("")
-    || '<option value="">No fills in window</option>');
-  renderArchivedFill();
 }
 
-function fillDiagnostics(f) {
-  const c = f.context;
-  const elapsed = (end, start) => start > 0 && end >= start ? (end - start) / 1e6 : null;
-  const edge = ref => ref > 0 && f.price > 0 && f.signed_qty
-    ? Math.sign(f.signed_qty) * (ref - f.price) / ref * 10000 : null;
-  return {
-    quote: edge(c?.quote_fv),
-    pre: c?.pre_ns > 0 && c.pre_ns < f.venue_ts ? edge(c.pre_mark) : null,
-    latency: elapsed(f.applied_ts, f.venue_ts),
-    lifetime: elapsed(f.venue_ts, c?.accepted_ns),
-  };
-}
-
-function renderArchivedFill() {
-  const f = chartHistory?.fills?.find(item => item.key === historyEl("history-fill").value);
-  const target = historyEl("fill-markouts");
-  if (!f) { target.textContent = ""; return; }
-  const currency = quoteAsset(f.instrument);
-  const rows = chartHistory.horizons_seconds.map(h => {
-    const m = f.marks.find(m => m.horizon === h);
-    const pending = !m && f.session === strategies.get(chartStrategyId)?.session_id
-      && currentViewerUnixMs() < f.applied_ts / 1e6 + (h + Math.max(0.2,h/4)) * 1000;
-    const net = finiteOrNull(m?.net);
-    return `<tr><td>${h}s</td><td>${m?.mark == null ? (pending ? "Pending" : "Missing") : formatLogTime(m.timestamp_ns)}</td>
-      <td>${money(m?.mark,currency,formatPrice)}</td><td>${money(net == null ? null : net + f.fee,currency)}</td>
-      <td>${money(net,currency)}</td><td>${net == null ? "—" : formatDisplayAmount(net * 10000 / (Math.abs(f.signed_qty)*f.price))}</td></tr>`;
-  }).join("");
-  const stats = fillDiagnostics(f);
-  const metric = (value, unit) => value == null ? "—" : formatDisplayAmount(value) + " " + unit;
-  target.innerHTML = `<p>${escapeHtml(f.instrument)} · ${escapeHtml(f.fill_id)} · ${Math.abs(f.signed_qty)} @ ${money(f.price,currency,formatPrice)} USDT · Fee ${money(f.fee,currency)} USDT</p>
-    <p>Venue fill ${f.venue_ts > 0 ? projectTimestamp(f.venue_ts / 1e6) : "—"} UTC+8 ·
-      <span title="Exchange fill to local application, including clock differences">Fill latency ${metric(stats.latency, "ms")}</span> ·
-      <span title="Exchange acceptance to this fill">Order lifetime ${metric(stats.lifetime, "ms")}</span></p>
-    <table><thead><tr><th>Before fees</th><th>Observed UTC+8</th><th>Reference USDT</th><th>Edge bps</th></tr></thead>
-    <tbody><tr title="Submitted price relative to the original fair value"><td>Quote Edge</td><td>At submit</td>
-      <td>${money(f.context?.quote_fv,currency,formatPrice)}</td><td>${formatDisplayAmount(stats.quote) || "—"}</td></tr>
-    <tr title="Last locally observed Microprice excluding own orders strictly before the exchange fill"><td>Pre-fill Edge</td>
-      <td>${stats.pre == null ? "—" : formatLogTime(f.context.pre_ns)}</td><td>${money(f.context?.pre_mark,currency,formatPrice)}</td>
-      <td>${formatDisplayAmount(stats.pre) || "—"}</td></tr></tbody></table>
-    <table><thead><tr><th title="Measured from local fill application">Horizon</th><th>Marked UTC+8</th><th>Microprice USDT</th><th>Gross USDT</th><th>Net USDT</th><th>Net bps</th></tr></thead><tbody>${rows}</tbody></table>`;
-}
-
-let archiveLoading = false;
 window.setInterval(() => {
-  if (chartStrategyId && chartHistory?.persisted && archiveEnd == null && !archiveLoading) loadChartHistory();
+  if (!document.hidden && (archiveEnd == null || chartFailures.size)) loadChartHistory();
 }, 5000);
 
+function refreshSelectedChart() {
+  const ids = [...chartStrategyIds];
+  const histories = ids.map(id => individualHistories.get(id));
+  chartLatest = null;
+  chartHistory = null;
+  if (!ids.length || histories.some(h => !h)) return;
+  if (ids.length === 1) {
+    chartHistory = histories[0];
+    const strategy = strategies.get(ids[0]);
+    if (strategy && strategy.session_id === chartHistory.session_id) appendChartStatus(strategy);
+  } else {
+    chartHistory = combineChartHistories(histories.map((h, i) => ({
+      ...h, points: chartPointsUsdt(h, ids[i], h.points),
+    })));
+  }
+}
+
+function chartRequestIds(allIds, now) {
+  // Keep the selected series current even when their individual rows are offscreen.
+  if (now >= nextFullRefresh) return allIds;
+  const visible = new Set(chartStrategyIds);
+  for (const pair of els.chartBody.querySelectorAll(".chart-pair")) {
+    const box = pair.getBoundingClientRect();
+    if (box.bottom >= 0 && box.top <= window.innerHeight) visible.add(pair.dataset.pair);
+  }
+  return allIds.filter(id => visible.has(id) || !individualHistories.has(id) || chartFailures.has(id));
+}
+
 async function loadChartHistory() {
-  if (!chartStrategyId) return;
-  const strategyId = chartStrategyId;
-  const token = ++chartRequestToken;
+  if (!els.chartViewer.open || chartRequest) return;
+  const allIds = [...new Set([...chartStrategyIds, ...strategies.keys()])];
+  const ids = chartRequestIds(allIds, performance.now());
+  if (!ids.length) return;
+  const controller = new AbortController();
+  chartRequest = controller;
+  const timeout = window.setTimeout(() => controller.abort(), 15000);
+  const period = chartWindow();
+  const end = archiveEnd ?? (windowHours[period] ? Math.floor(currentViewerUnixMs()) : null);
   try {
-    archiveLoading = true;
-    const params = new URLSearchParams({strategy_id: strategyId, window: chartWindow()});
-    if (archiveEnd != null) params.set("end_ms", String(archiveEnd));
-    if (fillCursors.length) params.set("cursor", String(fillCursors.at(-1)));
-    const response = await fetch("/strategy-history?" + params);
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const body = await response.json();
-    if (token !== chartRequestToken || strategyId !== chartStrategyId) return;
-    chartHistory = body;
-    if (body.persisted) renderArchiveControls(body);
-    chartLatest = null;
-    // A status that arrived while the request was out is newer than its
-    // last point. One from another run is left to the next status, so a
-    // mismatch cannot loop back into another load.
-    const strategy = strategies.get(strategyId);
-    if (strategy?.session_id === body.session_id) appendChartStatus(strategy);
+    const results = await Promise.allSettled(ids.map(async strategy_id => {
+      const params = new URLSearchParams({strategy_id, window: period});
+      if (end != null) params.set("end_ms", String(end));
+      const response = await fetch("/strategy-history?" + params, { signal: controller.signal });
+      if (!response.ok) throw new Error("HTTP " + response.status);
+      const h = await response.json();
+      // The archive clamps pages before the first run to that run.
+      if (end != null && h.start > end * 1e6) return { ...h, start: null, points: [] };
+      return h;
+    }));
+    if (controller !== chartRequest) return;
+    if (ids.length === allIds.length) nextFullRefresh = performance.now() + 60000;
+    chartFailures.clear();
+    results.forEach((result, i) => {
+      if (result.status === "fulfilled") individualHistories.set(ids[i], result.value);
+      else chartFailures.add(ids[i]);
+    });
+    const notice = historyEl("chart-notice");
+    notice.hidden = !chartFailures.size;
+    notice.textContent = chartFailures.size
+      ? "History refresh failed, retrying: " + [...chartFailures].map(strategyDisplayName).join(", ") : "";
+    const dated = allIds.map(id => individualHistories.get(id)).filter(h => h?.persisted && h.start != null);
+    if (dated.length) {
+      chartRange = {
+        window: period,
+        start: Math.min(...dated.map(h => h.start)), end: Math.max(...dated.map(h => h.end)),
+        earliest: Math.min(...dated.map(h => h.earliest)),
+      };
+      if (windowHours[period]) {
+        chartRange.start = Math.max(chartRange.earliest, chartRange.end - windowHours[period] * 3600e9);
+      }
+      renderArchiveControls(chartRange);
+    }
+    refreshSelectedChart();
     renderChartPanel();
-  } catch (error) {
-    if (token !== chartRequestToken) return;
-    els.chartBody.innerHTML = `<div class="chart-empty">Failed to load history: ${escapeHtml(String(error))}</div>`;
-  } finally { if (token === chartRequestToken) archiveLoading = false; }
+  } finally {
+    window.clearTimeout(timeout);
+    if (controller === chartRequest) {
+      chartRequest = null;
+      // A first snapshot can arrive while saved selections are loading.
+      if ([...strategies.keys()].some(id => !allIds.includes(id))) loadChartHistory();
+    }
+  }
 }
 
 function chartPointFromStatus(strategy, horizons) {
@@ -1767,9 +1802,14 @@ function markoutSeriesClass(seconds) {
 function chartPoints() {
   if (!chartHistory) return [];
   const points = chartLatest ? chartHistory.points.concat([chartLatest]) : chartHistory.points;
-  const assets = new Set((chartHistory.instruments || []).map(quoteAsset));
-  const currency = chartHistory.persisted ? (assets.size === 1 ? [...assets][0] : null)
-    : strategyCurrency(strategies.get(chartStrategyId));
+  if (chartStrategyIds.size > 1) return points;
+  return chartPointsUsdt(chartHistory, [...chartStrategyIds][0], points);
+}
+
+function chartPointsUsdt(history, id, points) {
+  const assets = new Set((history.instruments || []).map(quoteAsset));
+  const currency = history.persisted ? (assets.size === 1 ? [...assets][0] : null)
+    : strategyCurrency(strategies.get(id));
   if (currency === "USDT") return points;
   return points.map(point => ({ ...point, pnl: asUsdt(point.pnl, currency),
     low: asUsdt(point.low,currency), high: asUsdt(point.high,currency), drawdown: asUsdt(point.drawdown,currency),
@@ -1781,37 +1821,78 @@ function scheduleChartRender() {
   if (chartRenderTimer != null) return;
   chartRenderTimer = window.setTimeout(() => {
     chartRenderTimer = null;
-    renderChartPanel();
+    renderSelectedChart();
   }, 1000);
 }
 
+const chartDivider = document.getElementById("chart-divider");
+const chartsSideBySide = window.matchMedia("(min-width: 800px)");
+let preferredChartHeight = Math.max(0, parseInt(initialLayoutParams.get("chart-height"), 10) || 0);
+let chartResizeFrame = null;
+
+const chartHeightLimit = () => Math.max(CHART_HEIGHT, window.innerHeight - 180);
+
+function chartHeight(value = preferredChartHeight || CHART_HEIGHT) {
+  return Math.round(Math.max(120, Math.min(chartHeightLimit(), value)));
+}
+
+function updateChartDivider(height) {
+  chartDivider.setAttribute("aria-valuemin", "120");
+  chartDivider.setAttribute("aria-valuemax", String(chartHeightLimit()));
+  chartDivider.setAttribute("aria-valuenow", String(height));
+}
+
+bindHeightDivider(chartDivider, chartHeight, height => {
+  preferredChartHeight = height == null ? 0 : chartHeight(height);
+  if (chartResizeFrame != null) return;
+  chartResizeFrame = requestAnimationFrame(() => {
+    chartResizeFrame = null;
+    renderChartPanel();
+  });
+}, () => chartsSideBySide.matches ? 1 : 2);
+
+function renderSelectedChart() {
+  if (!els.chartViewer.open) return;
+  const names = [...chartStrategyIds].map(strategyDisplayName);
+  const missing = [...chartStrategyIds].filter(id => individualHistories.get(id)?.points.length === 0);
+  const label = "Selected · " + names.join(" + ") +
+    (missing.length ? " · No samples: " + missing.map(strategyDisplayName).join(", ") : "");
+  historyEl("selected-chart").innerHTML = names.length
+    ? chartPair(label, "", chartHistory, chartPoints())
+    : '<div class="chart-empty">Use the chart buttons in Strategies to select one or more strategies.</div>';
+  if (chartHover?.pair === "") renderChartHoverLayer();
+}
+
 function renderChartPanel() {
-  if (!chartStrategyId) {
-    els.chartBody.innerHTML = "";
-    return;
-  }
-  els.chartTitle.textContent = `${strategyDisplayName(chartStrategyId)} · ${chartHistory?.persisted ? historyEl("history-hours").selectedOptions[0].text : "this run"}`;
-  if (!chartHistory) {
-    els.chartBody.innerHTML = `<div class="chart-empty">Loading history…</div>`;
-    return;
-  }
-  const points = chartPoints();
+  if (!els.chartViewer.open) return;
+  const individual = [...strategies.keys()].sort().map(id => {
+    const h = individualHistories.get(id);
+    const points = h ? chartPointsUsdt(h, id, h.points) : [];
+    return chartPair(strategyDisplayName(id), id, h, points);
+  });
+  historyEl("individual-charts").innerHTML = individual.join("");
+  renderSelectedChart();
+  if (chartHover?.pair) renderChartHoverLayer();
+}
+
+function chartPair(label, id, history, points) {
+  const heading = `<h3 class="chart-pair-title">${escapeHtml(label)}</h3>`;
+  const open = `<section class="chart-pair" data-pair="${escapeHtml(id)}">${heading}`;
   if (points.length < 2) {
-    if (chartHistory.persisted) {
-      els.chartBody.innerHTML = '<div class="chart-empty">Waiting for recorded samples…</div>';
-      return;
-    }
-    const seconds = Math.round(Number(chartHistory.sample_interval_ms || 5000) / 1000);
-    els.chartBody.innerHTML = `<div class="chart-empty">Collecting data: the viewer keeps a point every ${seconds}s of this run.</div>`;
-    return;
+    const failed = id ? chartFailures.has(id) : [...chartStrategyIds].some(key => chartFailures.has(key));
+    const message = failed ? "History unavailable" : !history ? "Loading history…" : "Waiting for recorded samples…";
+    return open + `<div class="chart-empty">${message}</div></section>`;
   }
-  const width = Math.max(320, els.chartBody.clientWidth - 24);
+  const available = els.chartBody.clientWidth - 24;
+  const height = chartHeight();
+  updateChartDivider(height);
+  const width = Math.max(240, chartsSideBySide.matches ? Math.floor((available - 12) / 2) : available);
   const xDomain = [Number(points[0].timestamp_ns) / 1e6, Number(points[points.length - 1].timestamp_ns) / 1e6];
-  const horizons = chartHistory.horizons_seconds || [];
+  const horizons = history.horizons_seconds || [];
   const latest = points[points.length - 1];
   const since = formatLogTime(points[0].timestamp_ns).slice(0, 8);
   const pnlSvg = renderLineChartSvg({
-    width,
+    width, height,
     xDomain,
     chart: "pnl",
     series: [{ className: "chart-pnl", values: chartValues(points, point => point.pnl) }],
@@ -1819,7 +1900,7 @@ function renderChartPanel() {
   });
   const markoutSvg = horizons.length > 0
     ? renderLineChartSvg({
-      width,
+      width, height,
       xDomain,
       chart: "markout",
       series: horizons.map((_, index) => ({
@@ -1833,7 +1914,7 @@ function renderChartPanel() {
       <span class="chart-swatch ${markoutSeriesClass(seconds)}"></span>${escapeHtml(markoutHorizonLabel(seconds))}
       <span class="chart-legend-value">${escapeHtml(formatDisplayAmount(latest.markouts[index]))}</span>
     </span>`).join("");
-  els.chartBody.innerHTML = `
+  return open + `
     <div class="chart-block">
       <div class="chart-heading"><span>PnL (USDT)</span><span class="chart-legend-value">${escapeHtml(formatDisplayAmount(latest.pnl))}</span><span class="muted">since ${escapeHtml(since)}</span></div>
       ${pnlSvg}
@@ -1842,23 +1923,23 @@ function renderChartPanel() {
       <div class="chart-heading"><span>Cumulative markout, net of fees (USDT)</span><div class="chart-legend">${legend}</div></div>
       ${markoutSvg}
     </div>
-    <div class="chart-tooltip" hidden></div>`;
-  if (chartHover) renderChartHoverLayer();
+    <div class="chart-tooltip" hidden></div></section>`;
 }
 
 function renderChartHoverLayer() {
-  const tooltip = els.chartBody.querySelector(".chart-tooltip");
-  const points = chartPoints();
-  const index = chartHover ? nearestPointIndex(points, chartHover.t) : -1;
-  if (index < 0) {
-    for (const group of els.chartBody.querySelectorAll(".chart-hover")) group.innerHTML = "";
-    if (tooltip) tooltip.hidden = true;
-    return;
-  }
+  const body = [...els.chartBody.querySelectorAll(".chart-pair")].find(el => el.dataset.pair === chartHover.pair);
+  if (!body) return;
+  const tooltip = body.querySelector(".chart-tooltip");
+  const id = chartHover.pair;
+  const history = id ? individualHistories.get(id) : chartHistory;
+  if (!history || !tooltip) return;
+  const points = id ? chartPointsUsdt(history, id, history.points) : chartPoints();
+  const index = nearestPointIndex(points, chartHover.t);
+  if (index < 0) return;
   const point = points[index];
   const t = Number(point.timestamp_ns) / 1e6;
-  const horizons = chartHistory.horizons_seconds || [];
-  for (const svg of els.chartBody.querySelectorAll(".chart-svg")) {
+  const horizons = history.horizons_seconds || [];
+  for (const svg of body.querySelectorAll(".chart-svg")) {
     const values = svg.dataset.chart === "pnl"
       ? [{ className: "chart-pnl", v: point.pnl }]
       : horizons.map((_, i) => ({ className: markoutSeriesClass(horizons[i]), v: point.markouts[i] }));
@@ -1870,7 +1951,7 @@ function renderChartHoverLayer() {
     ${point.high == null ? "" : `<div>Low ${formatChartValue(point.low)} · High ${formatChartValue(point.high)} · Run drawdown ${formatChartValue(point.drawdown)} USDT</div>`}
     ${horizons.map((seconds, i) => `<div class="chart-tooltip-row"><span><span class="chart-swatch ${markoutSeriesClass(seconds)}"></span>MO ${escapeHtml(markoutHorizonLabel(seconds))}</span><span>${escapeHtml(formatChartValue(point.markouts[i]))}</span></div>`).join("")}`;
   tooltip.hidden = false;
-  const box = els.chartBody.getBoundingClientRect();
+  const box = body.getBoundingClientRect();
   const x = chartHover.clientX - box.left;
   const flip = x > box.width - 200;
   tooltip.style.left = `${flip ? x - tooltip.offsetWidth - 12 : x + 12}px`;
@@ -1879,8 +1960,16 @@ function renderChartHoverLayer() {
   tooltip.style.top = `${above ? y - tooltip.offsetHeight - 12 : y + 12}px`;
 }
 
+function clearChartHover() {
+  chartHover = null;
+  for (const group of els.chartBody.querySelectorAll(".chart-hover:not(:empty)")) group.innerHTML = "";
+  for (const tip of els.chartBody.querySelectorAll(".chart-tooltip:not([hidden])")) tip.hidden = true;
+}
+
 els.chartBody.addEventListener("pointermove", event => {
   const svg = event.target.closest(".chart-svg");
+  const pair = svg?.closest(".chart-pair").dataset.pair;
+  if (chartHover && chartHover.pair !== pair) clearChartHover();
   if (!svg) return;
   const rect = svg.getBoundingClientRect();
   const left = Number(svg.dataset.left);
@@ -1889,19 +1978,16 @@ els.chartBody.addEventListener("pointermove", event => {
   const t1 = Number(svg.dataset.t1);
   const x = Math.min(right, Math.max(left, event.clientX - rect.left));
   chartHover = {
+    pair,
     t: t0 + ((x - left) / Math.max(1, right - left)) * (t1 - t0),
     clientX: event.clientX,
     clientY: event.clientY,
   };
   renderChartHoverLayer();
 });
-els.chartBody.addEventListener("pointerleave", () => {
-  chartHover = null;
-  renderChartHoverLayer();
-});
-els.chartClose.addEventListener("click", () => selectChartStrategy(chartStrategyId));
+els.chartBody.addEventListener("pointerleave", clearChartHover);
 window.addEventListener("resize", () => {
-  if (chartStrategyId) renderChartPanel();
+  renderChartPanel();
 });
 
 function mergeLogLines(history, updates) {
@@ -2094,9 +2180,22 @@ function quoteControlKey(actorId, field) {
 
 function quoteSettingFields(settings) {
   if (!settings.tuning) return QUOTE_CONTROL_FIELDS;
-  return settings.tuning.global
-    ? [...QUOTE_CONTROL_FIELDS, ...QUOTE_TUNING_FIELDS, ...GLOBAL_QUOTE_TUNING_FIELDS]
-    : [...QUOTE_CONTROL_FIELDS, ...QUOTE_TUNING_FIELDS];
+  const fields = [...QUOTE_CONTROL_FIELDS, ...QUOTE_TUNING_FIELDS];
+  if (settings.tuning.global) fields.push(...GLOBAL_QUOTE_TUNING_FIELDS);
+  const guard = settings.tuning.aster_guard;
+  if (guard) {
+    fields.push(
+      ["tuning.aster_guard.adverse_imbalance", "逆向失衡阈值", "取值大于 0 小于 1。0.6 表示对侧一档量至少为同侧的 4 倍。"],
+      ["tuning.aster_guard.extra_ticks", "向外加档 (tick)", "强逆向时额外向外移动 0 或 1 档。0 关闭。"],
+      ["tuning.aster_guard.inward_hold_ms", "外移后保护 (ms)", "强逆向外移后等待 0–200 毫秒。0 关闭。"]
+    );
+    if (guard.min_inward_ticks != null) fields.push(
+      ["tuning.aster_guard.min_inward_ticks", "向内最小档数", "1 或 2 档。向内改价还需满足原有 bps 阈值。"],
+      ["tuning.aster_guard.inward_stable_ms", "向内稳定时间 (ms)", "目标价连续稳定 0–1000 毫秒才向内改价。0 关闭。"],
+      ["tuning.aster_guard.single_tick_wait_ms", "单档恢复时间 (ms)", "最小 2 档时，单档目标稳定多久后放行。0 表示严格禁止单档，非零时至少等于稳定时间，最多 2000 毫秒。"]
+    );
+  }
+  return fields;
 }
 
 function quoteSettingValues(actor) {
@@ -2154,6 +2253,17 @@ function quoteControlPayload(actor, draft) {
     const name = parts.pop();
     const target = parts.reduce((parent, part) => parent[part] ??= {}, values);
     target[name] = Number(value);
+  }
+  const g = values.tuning?.aster_guard;
+  if (g) {
+    const valid = (x, lo, hi) => Number.isInteger(x) && x >= lo && x <= hi;
+    if (!(g.adverse_imbalance > 0 && g.adverse_imbalance < 1)) throw new Error("逆向失衡阈值必须大于 0 且小于 1");
+    if (!valid(g.extra_ticks, 0, 1) || !valid(g.inward_hold_ms, 0, 200)) throw new Error("向外加档仅限 0 或 1，外移后保护为 0–200 整数毫秒");
+    if (g.min_inward_ticks != null) {
+      if (!valid(g.min_inward_ticks, 1, 2) || !valid(g.inward_stable_ms, 0, 1000)) throw new Error("最小档数仅限 1 或 2，稳定时间为 0–1000 整数毫秒");
+      const wait = g.single_tick_wait_ms;
+      if (!valid(wait, 0, 2000) || (wait > 0 && (g.min_inward_ticks !== 2 || wait < g.inward_stable_ms))) throw new Error("单档恢复设 0 关闭。启用时最小档数须为 2，恢复时间须在稳定时间至 2000 毫秒之间");
+    }
   }
   return actor.quote_controls.supports_notional_settings
     ? { command: "set_quoter_settings", actor_id, settings: values }
@@ -3123,11 +3233,13 @@ function syncUrlParams() {
   } else {
     url.searchParams.delete(URL_PARAM_LOG);
   }
-  if (chartStrategyId) {
-    url.searchParams.set(URL_PARAM_CHART, strategyDisplayName(chartStrategyId));
-  } else {
-    url.searchParams.delete(URL_PARAM_CHART);
-  }
+  url.searchParams.delete(URL_PARAM_CHART);
+  for (const id of chartStrategyIds) url.searchParams.append(URL_PARAM_CHART, strategyDisplayName(id));
+  if (els.chartViewer.open) url.searchParams.delete("charts");
+  else url.searchParams.set("charts", "collapsed");
+  const period = document.getElementById("history-hours").value;
+  if (period === "24h") url.searchParams.delete("chart-window");
+  else url.searchParams.set("chart-window", period);
   if (Object.hasOwn(STRATEGY_SORT_VALUES, strategySort.key)) {
     url.searchParams.set(URL_PARAM_SORT, `${strategySort.descending ? "-" : ""}${strategySort.key}`);
   } else {
@@ -3165,13 +3277,14 @@ saveLayoutButton.addEventListener("click", async () => {
   const current = new URLSearchParams(window.location.search);
   const layout = new URLSearchParams();
   for (const name of ["book-refresh", URL_PARAM_LEVELS, URL_PARAM_MARKETS, URL_PARAM_STRATEGIES,
-    URL_PARAM_LOG, URL_PARAM_CHART, URL_PARAM_SORT, URL_PARAM_VIEW,
+    URL_PARAM_LOG, URL_PARAM_CHART, "charts", "chart-window", URL_PARAM_SORT, URL_PARAM_VIEW,
     URL_PARAM_WINDOW, URL_PARAM_EXPANDED, URL_PARAM_ORDERS, "price-size", "strats", "details", "actor-sort",
     ...window.StrategyFilters.keys]) {
     for (const value of current.getAll(name)) layout.append(name, value);
   }
   layout.set("theme", document.documentElement.dataset.theme);
   if (!marketsPanel.open) layout.set("ladders", "collapsed");
+  if (preferredChartHeight) layout.set("chart-height", String(preferredChartHeight));
   if (preferredStrategyHeight) layout.set("strategy-height", String(Math.round(preferredStrategyHeight)));
   for (const [instrument, step] of manualLadderDensity) {
     if (ladders.has(instrument)) layout.append("density", `${instrument}:${step}`);
@@ -3247,6 +3360,7 @@ function syncLadderSubscriptions() {
   };
 }
 syncLadderSubscriptions();
+updateChartTitle();
 updatePanelVisibility();
 render();
 renderLog();

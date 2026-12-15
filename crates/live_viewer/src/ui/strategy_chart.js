@@ -100,13 +100,13 @@ function formatChartTick(value, step, maxDigits = 6) {
 }
 
 /// The plot's scales, kept on the SVG so hover can map a pointer back to time.
-function chartScales(width, xDomain, yDomain) {
+function chartScales(width, xDomain, yDomain, height) {
   const [t0, t1] = xDomain;
   const [y0, y1] = yDomain;
   const left = CHART_MARGIN.left;
   const right = width - CHART_MARGIN.right;
   const top = CHART_MARGIN.top;
-  const bottom = CHART_HEIGHT - CHART_MARGIN.bottom;
+  const bottom = height - CHART_MARGIN.bottom;
   return {
     left, right, top, bottom,
     x: t => left + (t1 === t0 ? 0 : ((t - t0) / (t1 - t0)) * (right - left)),
@@ -132,7 +132,7 @@ function linePath(values, scales, stepped) {
 
 /// One line chart. `series` is `[{ key, className, values }]`, drawn in
 /// order; every series shares the x domain so the two charts line up.
-function renderLineChartSvg({ width, xDomain, chart, series, ariaLabel }) {
+function renderLineChartSvg({ width, height = CHART_HEIGHT, xDomain, chart, series, ariaLabel }) {
   // A loop, not `Math.min(...values)`: every value as a call argument
   // throws once there are more than an engine allows (~125k in V8).
   let low = 0;
@@ -146,7 +146,7 @@ function renderLineChartSvg({ width, xDomain, chart, series, ariaLabel }) {
   }
   const yTicks = niceTicks(low, high);
   const yDomain = [yTicks[0] ?? -1, yTicks[yTicks.length - 1] ?? 1];
-  const scales = chartScales(width, xDomain, yDomain);
+  const scales = chartScales(width, xDomain, yDomain, height);
   const buckets = Math.max(50, Math.floor(scales.right - scales.left));
   const formatTick = tick => formatChartTick(tick, yTicks[1] - yTicks[0], 2);
   const shownTickLabels = new Set(yTicks.includes(0) ? [formatTick(0)] : []);
@@ -165,7 +165,7 @@ function renderLineChartSvg({ width, xDomain, chart, series, ariaLabel }) {
   const lines = series.map(line =>
     `<path class="chart-line ${line.className}" d="${linePath(downsampleMinMax(line.values, buckets), scales, chart === "markout")}"></path>`,
   ).join("");
-  return `<svg class="chart-svg" data-chart="${chart}" width="${width}" height="${CHART_HEIGHT}" viewBox="0 0 ${width} ${CHART_HEIGHT}" role="img" aria-label="${ariaLabel}"
+  return `<svg class="chart-svg" data-chart="${chart}" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" role="img" aria-label="${ariaLabel}"
       data-left="${scales.left}" data-right="${scales.right}" data-t0="${xDomain[0]}" data-t1="${xDomain[1]}"
       data-y0="${yDomain[0]}" data-y1="${yDomain[1]}">
     ${grid}${xAxis}${lines}
@@ -200,6 +200,7 @@ function renderChartHover(svg, t, values) {
     Number(svg.getAttribute("width")),
     [Number(svg.dataset.t0), Number(svg.dataset.t1)],
     [Number(svg.dataset.y0), Number(svg.dataset.y1)],
+    Number(svg.getAttribute("height")),
   );
   const x = Math.min(right, Math.max(left, scales.x(t))).toFixed(1);
   const dots = values
@@ -813,3 +814,44 @@ function drawMarketCanvas(canvas, tooltipEl, opts) {
 window.MarketChartHistory = MarketChartHistory;
 window.buildLadderRowMapper = buildLadderRowMapper;
 window.drawMarketCanvas = drawMarketCanvas;
+
+// Histories contain cumulative amounts. Carry each strategy forward between
+// observations and sum only after applying all updates at the same timestamp.
+function combineChartHistories(histories) {
+  const horizons = [...new Set(histories.flatMap(h => h.horizons_seconds))].sort((a, b) => a - b);
+  const events = [];
+  histories.forEach((history, index) => {
+    const columns = horizons.map(seconds => history.horizons_seconds.indexOf(seconds));
+    for (const point of history.points) {
+      events.push({ index, time: point.timestamp_ns, pnl: point.pnl,
+        marks: columns.map(i => i < 0 ? null : point.markouts[i]) });
+    }
+  });
+  events.sort((a, b) => a.time - b.time);
+  const latest = new Map();
+  const points = [];
+  function sum(value) {
+    let total = 0;
+    for (const entry of latest.values()) {
+      const amount = value(entry);
+      if (!Number.isFinite(amount)) return null;
+      total += amount;
+    }
+    return total;
+  }
+  events.forEach((event, i) => {
+    latest.set(event.index, event);
+    if (event.time === events[i + 1]?.time) return;
+    points.push({ timestamp_ns: event.time, pnl: sum(e => e.pnl),
+      markouts: horizons.map((_, j) => sum(e => e.marks[j])) });
+  });
+  const dated = histories.filter(h => h.start != null);
+  return {
+    persisted: histories[0].persisted, window: histories[0].window,
+    start: dated.length ? Math.min(...dated.map(h => h.start)) : null,
+    end: dated.length ? Math.max(...dated.map(h => h.end)) : null,
+    earliest: Math.min(...dated.map(h => h.earliest)),
+    latest: Math.max(...dated.map(h => h.latest)),
+    horizons_seconds: horizons, points,
+  };
+}

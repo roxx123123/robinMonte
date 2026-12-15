@@ -109,6 +109,8 @@ pub struct InFlightIoc {
 /// allocation and a reference count per order every time. Tests own theirs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ActorContext<'a> {
+    pub decision_ts: Timestamp,
+    pub feeds_show_own_orders: bool,
     pub instrument_position: f64,
     pub global_position: Option<f64>,
     pub mode: StrategyMode,
@@ -244,6 +246,10 @@ pub struct ActorOrderEvent {
 }
 
 pub trait Actor {
+    fn quote_due(&self, _now: Timestamp) -> bool { false }
+    fn record_amend(&self, _ctx: &ActorContext, _side: Side, _price: f64,
+                    _child: &InternalOrderId, _timestamp: Timestamp) {}
+
     fn id(&self) -> &ActorId;
     fn quote_breakdown(
         &self,
@@ -616,6 +622,7 @@ mod tests {
                 order_notional_limit: 6.0,
                 max_position_notional: 1_000.0,
                 tuning: Some(QuoterNotionalTuning {
+                    aster_guard: None,
                     reprice_outward_bps: 0.0,
                     reprice_inward_bps: 0.0,
                     local: QuoterNotionalSkew {
@@ -1916,6 +1923,7 @@ mod tests {
                 order_notional_limit: 6.0,
                 max_position_notional: 300.0,
                 tuning: Some(QuoterNotionalTuning {
+                    aster_guard: None,
                     reprice_outward_bps: 2.0,
                     reprice_inward_bps: 3.0,
                     local: QuoterNotionalSkew {
@@ -3023,6 +3031,263 @@ mod tests {
         ))
     }
 
+    fn guard_quoter(ticks: u8, ms: u16, threshold: f64) -> Result<Quoter, String> {
+        use monte_core::strategy_telemetry::{
+            AsterGuard, QuoterNotionalSkew, QuoterNotionalTuning, QuoterSettings,
+        };
+        let mut params = sample_actor_params("Quoter:q1");
+        params.instrument = InstrumentId::from("ASTER.TESTUSDTP");
+        let mut q = Quoter::with_price_change_mode_and_post_only(
+            params,
+            0.,
+            QuoterPriceChangeMode::Amend,
+            true,
+        );
+        q.set_quoter_settings(QuoterSettings {
+            half_spread_bps: 5.,
+            fair_mid_offset_bps: 0.,
+            order_notional_limit: 6.,
+            max_position_notional: 1000.,
+            tuning: Some(QuoterNotionalTuning {
+                aster_guard: Some(AsterGuard {
+                    adverse_imbalance: threshold,
+                    extra_ticks: ticks,
+                    inward_hold_ms: ms,
+                    min_inward_ticks: 1,
+                    inward_stable_ms: 0,
+                    single_tick_wait_ms: 0,
+                }),
+                reprice_outward_bps: 0.,
+                reprice_inward_bps: 1.,
+                local: QuoterNotionalSkew {
+                    full_skew_notional: 500.,
+                    entry_skew_bps: 0.,
+                    exit_skew_bps: 0.,
+                    extra_entry_widen_bps: 0.,
+                },
+                global: None,
+            }),
+        })?;
+        Ok(q)
+    }
+    fn guard_ctx(side: Side, b: f64, a: f64) -> ActorContext<'static> {
+        let mut c = ctx(
+            0.,
+            StrategyMode::Normal,
+            true,
+            vec![resting_order(side, 100., 0.05)],
+        );
+        c.book = Cow::Owned(BookEvent::new(
+            "ASTER.TESTUSDTP",
+            vec![BookLevel::new(99., b)],
+            vec![BookLevel::new(101., a)],
+        ));
+        c
+    }
+    fn amend_at(q: &Quoter, c: &ActorContext, side: Side) -> Option<f64> {
+        q.on_signal_update(c).into_iter().find_map(|i| match i {
+            OrderIntent::AmendLimit {
+                side: s,
+                price,
+                quantity,
+                ..
+            } if s == side => {
+                assert!(price * quantity <= 6.);
+                Some(price)
+            }
+            _ => None,
+        })
+    }
+    #[test]
+    fn aster_guard_ticks_are_directional_and_never_stack() {
+        let q = guard_quoter(1, 100, 0.6).unwrap();
+        for (side, b, a, p, base) in [
+            (Side::Buy, 1., 4., 99.94, 99.95),
+            (Side::Sell, 4., 1., 100.06, 100.05),
+        ] {
+            let mut c = guard_ctx(side, b, a);
+            assert_eq!(amend_at(&q, &c, side), Some(p));
+            assert!(
+                (q.quote_breakdown(&c, side, p)
+                    .unwrap()
+                    .aster_guard_bps
+                    .abs()
+                    - 1.)
+                    .abs()
+                    < 1e-8
+            );
+            assert_eq!(amend_at(&q, &guard_ctx(side, a, b), side), Some(base));
+            assert_eq!(
+                amend_at(&guard_quoter(0, 100, 0.6).unwrap(), &c, side),
+                Some(base)
+            );
+            c.resting_orders.to_mut()[0].price = p;
+            if let Some(next) = amend_at(&q, &c, side) {
+                assert_eq!(next, base);
+            }
+            c.resting_orders.to_mut().clear();
+            assert!(q.on_signal_update(&c).iter().any(
+                |i| matches!(i,OrderIntent::SubmitLimit{side:s,price,..} if *s==side && *price==base)
+            ));
+        }
+    }
+    #[test]
+    fn aster_guard_subtracts_confirmed_own_size_only_on_live_books() {
+        let q = guard_quoter(1, 0, 0.6).unwrap();
+        let mut c = guard_ctx(Side::Buy, 0.06, 0.05);
+        c.book = Cow::Owned(BookEvent::new(
+            "ASTER.TESTUSDTP",
+            vec![BookLevel::new(100., 0.06)],
+            vec![BookLevel::new(101., 0.05)],
+        ));
+        assert_eq!(amend_at(&q, &c, Side::Buy), Some(99.94));
+        c.feeds_show_own_orders = false;
+        assert_eq!(amend_at(&q, &c, Side::Buy), Some(99.95));
+        c.feeds_show_own_orders = true;
+        c.resting_orders.to_mut()[0].quantity = 0.06;
+        assert_eq!(amend_at(&q, &c, Side::Buy), Some(99.95));
+    }
+    #[test]
+    fn aster_guard_hold_is_scoped_to_child_and_decision_clock() {
+        for ms in [0, 100, 200] {
+            let q = guard_quoter(0, ms, 0.6).unwrap();
+            let mut c = guard_ctx(Side::Buy, 1., 5.);
+            let id = InternalOrderId::from("child");
+            q.record_amend(&c, Side::Buy, 99.95, &id, 1000);
+            c.resting_orders.to_mut()[0].price = 99.95;
+            c.fair_value.value = SignalValue::Number(100.1);
+            assert!(amend_at(&q, &c, Side::Buy).is_some());
+            c.resting_orders.to_mut()[0].internal_order_id = id;
+            c.decision_ts = 1000 + u64::from(ms) * 1_000_000;
+            assert!(amend_at(&q, &c, Side::Buy).is_some());
+            if ms == 0 {
+                continue;
+            }
+            c.decision_ts -= 1;
+            assert_eq!(amend_at(&q, &c, Side::Buy), None);
+            c.submits_muted = true;
+            assert!(
+                q.on_signal_update(&c)
+                    .iter()
+                    .any(|i| matches!(i, OrderIntent::CancelOrder { .. }))
+            );
+            c.submits_muted = false;
+            c.fair_value.value = SignalValue::Number(99.9);
+            assert!(amend_at(&q, &c, Side::Buy).unwrap() < 99.95);
+            c.fair_value.is_valid = false;
+            assert!(matches!(
+                q.on_signal_update(&c)[0],
+                OrderIntent::CancelAllForActor { .. }
+            ));
+        }
+    }
+    #[test]
+    fn aster_guard_rejects_invalid_settings() {
+        for (t, m, h) in [
+            (2, 100, 0.6),
+            (1, 201, 0.6),
+            (0, 0, 0.),
+            (1, 100, 1.),
+            (0, 0, f64::NAN),
+        ] {
+            assert!(guard_quoter(t, m, h).is_err());
+        }
+    }
+
+    fn tuned_inward(ticks: u8, stable: u16, wait: u16) -> Result<Quoter, String> {
+        let mut q = guard_quoter(0, 0, 0.6)?;
+        let mut settings = q.quoter_controls().unwrap().notional_tuning.unwrap();
+        let guard = settings.aster_guard.as_mut().unwrap();
+        guard.min_inward_ticks = ticks;
+        guard.inward_stable_ms = stable;
+        guard.single_tick_wait_ms = wait;
+        q.set_quoter_settings(monte_core::strategy_telemetry::QuoterSettings {
+            half_spread_bps: 5.,
+            fair_mid_offset_bps: 0.,
+            order_notional_limit: 6.,
+            max_position_notional: 1000.,
+            tuning: Some(settings),
+        })?;
+        Ok(q)
+    }
+    #[test]
+    fn inward_tick_and_stability_grid() {
+        for side in [Side::Buy, Side::Sell] {
+            for ticks in [1, 2] {
+                for stable in [0u16, 100, 200, 300] {
+                    for distance in [1, 2, 3] {
+                        let q = tuned_inward(ticks, stable, 0).unwrap();
+                        let mut c = guard_ctx(side, 1., 1.);
+                        let sign = if side == Side::Buy { -1. } else { 1. };
+                        c.resting_orders.to_mut()[0].price =
+                            100. + sign * (0.05 + f64::from(distance) * 0.01);
+                        c.fair_value.value = SignalValue::Number(100. - sign * 0.003);
+                        let at = |c: &mut ActorContext, t| {
+                            c.decision_ts = t;
+                            amend_at(&q, c, side).is_some()
+                        };
+                        let allow = distance >= ticks;
+                        assert_eq!(at(&mut c, 0), allow && stable == 0);
+                        if stable > 0 {
+                            let d = u64::from(stable) * 1_000_000;
+                            assert_eq!(q.quote_due(d), allow);
+                            assert!(!at(&mut c, d - 1));
+                            assert_eq!(at(&mut c, d), allow);
+                        }
+                        assert_eq!(at(&mut c, 2_000_000_000), allow);
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn single_tick_fallback_reset_and_risk_bypass() {
+        let q = tuned_inward(2, 100, 500).unwrap();
+        let mut c = guard_ctx(Side::Buy, 1., 1.);
+        c.resting_orders.to_mut()[0].price = 99.94;
+        c.fair_value.value = SignalValue::Number(100.003);
+        assert_eq!(amend_at(&q, &c, Side::Buy), None);
+        c.decision_ts = 499_999_999;
+        assert_eq!(amend_at(&q, &c, Side::Buy), None);
+        c.decision_ts += 1;
+        assert!(amend_at(&q, &c, Side::Buy).is_some());
+        c.resting_orders.to_mut()[0].internal_order_id = "other".into();
+        assert_eq!(amend_at(&q, &c, Side::Buy), None);
+        c.decision_ts += 500_000_000;
+        c.fair_value.value = SignalValue::Number(100.02);
+        assert_eq!(amend_at(&q, &c, Side::Buy), None);
+        c.decision_ts += 99_999_999;
+        assert_eq!(amend_at(&q, &c, Side::Buy), None);
+        c.fair_value.value = SignalValue::Number(99.9);
+        assert!(amend_at(&q, &c, Side::Buy).unwrap() < 99.94);
+        assert!(!q.quote_due(u64::MAX));
+        c.fair_value.value = SignalValue::Number(100.02);
+        assert_eq!(amend_at(&q, &c, Side::Buy), None);
+        c.fair_value.is_valid = false;
+        assert!(matches!(
+            q.on_signal_update(&c)[0],
+            OrderIntent::CancelAllForActor { .. }
+        ));
+        assert!(!q.quote_due(u64::MAX));
+        c.fair_value.is_valid = true;
+        c.instrument_position = -1.;
+        c.mode = StrategyMode::ReducePosition;
+        assert!(amend_at(&q, &c, Side::Buy).is_some());
+    }
+    #[test]
+    fn inward_settings_out_of_bounds_are_rejected() {
+        for (t, s, w) in [
+            (0, 0, 0),
+            (3, 0, 0),
+            (1, 1001, 0),
+            (1, 100, 200),
+            (2, 200, 100),
+            (2, 0, 2001),
+        ] {
+            assert!(tuned_inward(t, s, w).is_err());
+        }
+    }
+
     fn sample_actor_params(id: &str) -> ActorParams {
         ActorParams::new(
             id,
@@ -3139,6 +3404,8 @@ mod tests {
         resting_orders: Vec<RestingOrder>,
     ) -> ActorContext<'static> {
         ActorContext {
+            decision_ts: 0,
+            feeds_show_own_orders: true,
             instrument_position,
             global_position: None,
             mode,

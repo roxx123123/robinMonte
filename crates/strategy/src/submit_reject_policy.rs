@@ -216,6 +216,14 @@ impl SubmitRejectPolicy {
             return SubmitRejectPolicyAction::default();
         }
         let fingerprint = self.fingerprint_for_order(order);
+        if matches!(reason, RejectReason::LocalDeferred(_)) {
+            // Suppress just the repeated quote. Never escalate local contention,
+            // shorten a stronger hold, or silence the opposite side.
+            let until = timestamp.saturating_add(200_000_000);
+            let deadline = self.same_intent_blocked_until.entry(fingerprint).or_default();
+            *deadline = (*deadline).max(until);
+            return SubmitRejectPolicyAction::default();
+        }
         let side_key = SubmitSideKey::from(&fingerprint);
         let kind = reason.kind();
         let consecutive = self
