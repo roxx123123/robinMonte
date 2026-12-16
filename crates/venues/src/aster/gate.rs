@@ -18,6 +18,10 @@ struct State {
     banned: bool,
     #[serde(default)]
     next_inward: u64,
+    #[serde(default)]
+    pressure_until: [u64; 3],
+    #[serde(default)]
+    inward_claim_until: u64,
 }
 
 #[derive(Debug, PartialEq)]
@@ -51,6 +55,16 @@ impl State {
         let wait = |ns, why| Wait(Duration::from_nanos(ns), why);
         if self.banned {
             return wait(60 * SEC, "418_manual_reset");
+        }
+        // Header feedback also covers requests made outside this worker pool.
+        let tier = match traffic {
+            Traffic::Inward => Some(0),
+            Traffic::Submit => Some(1),
+            Traffic::Outward => Some(2),
+            _ => None,
+        };
+        if let Some(i) = tier && self.pressure_until[i] > now {
+            return wait(self.pressure_until[i]-now, "exchange_pressure");
         }
         if now < self.until {
             return wait(self.until - now, "cooldown");
@@ -149,6 +163,23 @@ impl Gate {
     pub(crate) fn host() -> Self {
         Self(path().with_file_name("aster-recovery-v1"))
     }
+    pub(crate) fn feedback(&self, headers: &reqwest::header::HeaderMap) -> io::Result<()> {
+        let count = |name: &str| headers.get(name).and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        let short = count("x-mbx-order-count-10s");
+        let orders = count("x-mbx-order-count-1m");
+        let weight = count("x-mbx-used-weight-1m");
+        let pressure = [(100, 600, 600), (120, 700, 700), (150, 780, 780)]
+            .map(|(s,o,w)| short >= s || orders >= o || weight >= w);
+        if !pressure.contains(&true) { return Ok(()); }
+        update(&self.0, |state| {
+            let until = now_timestamp_ns().saturating_add(2 * SEC);
+            for (slot, high) in state.pressure_until.iter_mut().zip(pressure) {
+                if high { *slot = (*slot).max(until); }
+            }
+            Ok(())
+        })
+    }
     pub(crate) fn epoch(&self) -> io::Result<u64> {
         update(&self.0, |s| Ok(s.epoch))
     }
@@ -188,12 +219,29 @@ impl Gate {
         })
     }
     pub(super) fn preview(&self, t: Traffic) -> io::Result<bool> {
+        self.preview_at(t, now_timestamp_ns)
+    }
+    fn preview_at(&self, t: Traffic, clock: impl FnOnce() -> u64) -> io::Result<bool> {
         update(&self.0, |s| {
-            let now = now_timestamp_ns();
-            Ok(s.strikes == 0
-                && now >= s.ramp_until
-                && matches!(s.clone().admit(now, t, 0), Admission::Send)
-                && account(&self.0.with_file_name("aster-budget-v1"), t, || now, false)?)
+            let now = clock();
+            let mut candidate = s.clone();
+            if s.strikes != 0 || now < s.ramp_until
+                || (t == Traffic::Inward && now < s.inward_claim_until)
+                || !matches!(candidate.admit(now, t, 0), Admission::Send)
+            {
+                return Ok(false);
+            }
+            let mut scarce = false;
+            if !evaluate(&self.0.with_file_name("aster-budget-v1"), t, || now, false, &mut scarce)? {
+                return Ok(false);
+            }
+            // Several workers can receive the same tick. Let one hand off its
+            // inward quote before the others create children for that slot.
+            // Never charge quota here; dispatch still rechecks the full gate.
+            if t == Traffic::Inward && (scarce || candidate.next_inward != s.next_inward) {
+                s.inward_claim_until = now.saturating_add(3 * MS);
+            }
+            Ok(true)
         })
     }
 }
@@ -250,4 +298,58 @@ fn paced_cancel_priority_and_inward_recovery_are_independent() {
     assert_eq!(s.admit(3*SEC+200*MS, Inward, 8), Send);
     assert_eq!(s.admit(64*SEC, Inward, 9), Send);
     assert_eq!(s.admit(64*SEC, Inward, 10), Send);
+}
+
+#[test]
+fn response_pressure_reserves_cancels_and_expires() {
+    let path = std::env::temp_dir().join(format!("gate-feedback-{}", now_timestamp_ns()));
+    let gate = Gate(path.clone());
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert("x-mbx-order-count-10s", "120".parse().unwrap());
+    gate.feedback(&headers).unwrap();
+    update(&path, |s| {
+        let now = now_timestamp_ns();
+        assert!(matches!(s.admit(now, Traffic::Submit, 1), Admission::Wait(_, "exchange_pressure")));
+        assert_eq!(s.admit(now, Traffic::Outward, 1), Admission::Send);
+        Ok(())
+    }).unwrap();
+    headers.insert("x-mbx-used-weight-1m", "800".parse().unwrap());
+    gate.feedback(&headers).unwrap();
+    update(&path, |s| {
+        let now = now_timestamp_ns();
+        assert!(matches!(s.admit(now, Traffic::Outward, 1), Admission::Wait(..)));
+        assert_eq!(s.admit(now, Traffic::Urgent, 1), Admission::Send);
+        assert_eq!(s.admit(now+3*SEC, Traffic::Inward, 1), Admission::Send);
+        Ok(())
+    }).unwrap();
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn only_one_worker_prepares_a_paced_inward_amend() {
+    use Traffic::*;
+    let dir = std::env::temp_dir().join(format!("inward-claim-{}", now_timestamp_ns()));
+    std::fs::create_dir(&dir).unwrap();
+    let gate = Gate(dir.join("state"));
+    let now = 120 * SEC;
+    let preview = |t, offset| gate.preview_at(t, || now + offset * MS).unwrap();
+    assert!(preview(Inward, 0) && preview(Inward, 0));
+    assert_eq!(gate.dispatch_at(Essential(480), 1, || now - 11 * SEC).unwrap(), Admission::Send);
+    let winners = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..10).map(|_| s.spawn(|| preview(Inward, 0))).collect();
+        handles.into_iter().filter_map(|h| h.join().unwrap().then_some(())).count()
+    });
+    assert_eq!(winners, 1);
+    for t in [Submit, Outward, Urgent, Cancel, Essential(5)] {
+        assert!(preview(t, 1));
+    }
+    // An abandoned handoff does not consume the 200 ms dispatch interval.
+    assert!(!preview(Inward, 2));
+    assert!(preview(Inward, 3));
+    assert_eq!(gate.dispatch_at(Inward, 2, || now+4*MS).unwrap(), Admission::Send);
+    assert!(!preview(Inward, 203));
+    assert!(preview(Inward, 204));
+    update(&gate.0, |s| { s.limited(now+205*MS,None,false,1); Ok(()) }).unwrap();
+    assert!(matches!(gate.dispatch_at(Inward, 3, || now+206*MS).unwrap(), Admission::Wait(_, "cooldown")));
+    std::fs::remove_dir_all(dir).unwrap();
 }

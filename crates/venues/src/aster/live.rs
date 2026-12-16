@@ -155,6 +155,8 @@ struct OrderStatusReply {
     order: OrderReply,
     status: String,
     executed_qty: String,
+    #[serde(skip)]
+    trades: Vec<super::orders::Trade>,
 }
 
 struct Startup<'a> {
@@ -340,6 +342,8 @@ impl Session {
         let mut guard = recovery::PositionGuard::default();
         let mut position_check = false;
         let mut stream_confirmed = true;
+        let mut check_after_frame = false;
+        let mut check_after_drain = false;
         let mut reconnect: Option<BoxFuture<'static, Socket>> = None;
         let mut requests = RestTasks::new();
         // Startup already verified the account. Do not clear fresh quotes
@@ -392,6 +396,10 @@ impl Session {
             let can_dispatch =
                 (blocked_until.is_none() || guard.paused())
                     && command_index(queued, requests.len(), &self.orders).is_some();
+            let drained = self.orders.is_empty() && requests.is_empty();
+            let kick = guard.paused() && stream_confirmed && self.socket.is_some()
+                && blocked_until.is_none() && (check_after_frame ||
+                    (check_after_drain && drained && guard.ready(true)));
             tokio::select! {
                 _ = async {
                     if let Some(deadline) = recovery_deadline {
@@ -409,6 +417,8 @@ impl Session {
                     reconnect = None;
                     self.socket = Some(socket);
                     stream_confirmed = false;
+                    check_after_frame = true;
+                    check_after_drain = true;
                     last_frame = Instant::now();
                     position_since = now_timestamp_ns();
                     keepalive.reset();
@@ -446,8 +456,10 @@ impl Session {
                         }
                         result => {
                             let revision = self.position_revision;
+                            let checking = matches!(&result, RestResult::Reconcile(..));
                             self.on_rest_result(result)?;
                             if self.position_revision != revision {
+                                if checking { guard.stream_lost(); }
                                 position_since = now_timestamp_ns();
                             }
                         }
@@ -491,7 +503,14 @@ impl Session {
                         guard.stream_lost();
                     }
                 }
-                _ = heartbeat.tick() => {
+                // Two one-shot checks on reconnect. Keep the shared periodic
+                // clock aligned, and never accelerate quota or mismatch retries.
+                _ = async {
+                    if !kick { heartbeat.tick().await; }
+                } => {
+                    if stream_confirmed && blocked_until.is_none() {
+                        check_after_frame = false;
+                    }
                     if let Some(socket) = &mut self.socket {
                         if last_frame.elapsed() > Duration::from_secs(20) {
                             self.disconnect("private stream silent");
@@ -522,13 +541,16 @@ impl Session {
                             }
                             order.checking_cancel = true;
                             let (rest, symbol, client) = (self.rest.clone(), self.symbol.clone(), client.clone());
+                            let known = order.cumulative();
+                            let id = order.venue_id;
                             requests.push(Box::pin(async move {
-                                let result = rest.get_checked(ORDER_PATH, &[("symbol", &symbol), ("origClientOrderId", &client)]).await;
+                                let result = recovery::terminal_state(&rest, &symbol, &client, id, known).await;
                                 RestResult::Reconcile(client, result)
                             }));
                         }
                         if self.socket.is_some() && stream_confirmed && !position_check && requests.len() < MAX_REST_IN_FLIGHT - CANCEL_RESERVE
                             && guard.ready(self.orders.is_empty() && requests.is_empty()) {
+                            check_after_drain = false;
                             position_check = true;
                             let recovering = guard.paused();
                             let (rest, symbol, revision) = (self.rest.clone(), self.symbol.clone(), self.position_revision);
@@ -982,6 +1004,20 @@ impl Session {
                         state.order.update_time,
                         &self.output,
                     )?;
+                    let total = super::orders::number(&state.executed_qty)?;
+                    if total > order.cumulative() + 1e-9 && !state.trades.is_empty() {
+                        let filled = state.status == "FILLED";
+                        let events = order.missing_trades(&self.symbol, &client, state.trades, total, filled)?;
+                        eprintln!("Aster replaying {} verified missing trades before position check", events.len());
+                        for event in events {
+                            order.update(event, &self.output, &mut self.position)?;
+                            self.position_revision += 1;
+                        }
+                        if filled {
+                            self.close_order(client);
+                            return Ok(());
+                        }
+                    }
                     if order.still_open(&state.status, &state.executed_qty)? {
                         return Ok(());
                     }

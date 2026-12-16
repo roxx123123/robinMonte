@@ -1,0 +1,37 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>东京文件 · LiveViewer</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;padding:32px 20px;max-width:900px;font:15px/1.55 system-ui,sans-serif;background:#0c121b;color:#e9eff7}a{color:#6edbcb;text-decoration:none}a:hover{text-decoration:underline}header,li,nav{display:flex;align-items:center;justify-content:space-between;gap:14px}h1{font-size:28px}h2{font-size:17px;margin:0 0 12px}section{padding:20px;background:#141e2b;border:1px solid #29384c;border-radius:12px;margin:16px 0}small,p{color:#a6b8cd;display:block;font-size:13px;margin:4px 0}ul{list-style:none;padding:0;margin:0}li{border-top:1px solid #2a384b;padding:12px 0}strong{font-weight:500;overflow-wrap:anywhere}li div{min-width:0}a{flex:none}nav{flex-wrap:wrap;justify-content:flex-start}button,.open{font:inherit;cursor:pointer;color:#062a2c;background:#77decf;padding:8px 15px;border:none;border-radius:6px}button:disabled{opacity:.6}#drop{border:1px dashed #637e9c;border-radius:8px;padding:16px}#drop.over{background:#233d47}progress{width:100%;accent-color:#77decf}output{overflow-wrap:anywhere;display:block;margin-top:6px}small{font-variant-numeric:tabular-nums}
+
+#compose{margin-top:20px;border-top:1px solid #29384c;padding-top:16px}
+#compose label{font-weight:600}
+textarea{display:block;resize:vertical;width:100%;margin:10px 0;padding:12px;border-radius:8px;min-height:110px;background:#0c121b;border:1px solid #445670;color:inherit;font:inherit}
+textarea:focus{outline:2px solid #77decf}
+#compose footer,.entry header{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.entry{border-top:1px solid #29384c;padding:12px 0}
+.entry pre{font:inherit;white-space:pre-wrap;overflow-wrap:anywhere;max-height:320px;overflow:auto;margin:8px 0}
+.secondary{background:#213447;color:#89e1d6;font-size:14px;padding:5px 12px}
+#note-status{color:#77decf}
+</style>
+<header><a href="/">← LiveViewer</a><small>东京服务器　·　个人空间</small></header>
+<h1>东京文件</h1>
+<section><h2>Aster 全市场 14 天测试方案</h2><p>2026-12-16　·　586 个合约　·　含合约清单与 Half Spread 扫描方法</p><br>
+<nav><a class="open" href="/tokyo/plan.html" target="_blank" rel="noopener">在线阅读 ↗</a><a href="/tokyo/sent/aster-plan.zip">下载离线包</a></nav></section>
+<section><h2>发给你的文件</h2><ul><!--SENT--></ul></section>
+<section><h2>发送到东京服务器</h2>
+<div id="drop"><button id="pick">选择文件</button>　或拖放到这里<input type="file" multiple hidden id="files">
+<p>可多选，单个文件上限 512 MiB，上传区总容量 5 GiB。重名文件自动改名。</p>
+<progress hidden max="100" value="0"></progress><output role="status"></output></div>
+<div id="compose">
+<label for="note">文字记录</label>
+<textarea id="note" maxlength="20000" rows="4" placeholder="在这里输入或粘贴文字，保存到东京服务器…" aria-describedby="note-count"></textarea>
+<footer><small id="note-count">0 / 20,000</small><button type="button" id="save-note" disabled>保存文字</button></footer>
+<output id="note-status" role="status"></output>
+</div></section>
+<section><h2>已保存的文字</h2>
+<div id="notes"><p>正在读取记录…</p></div>
+<button type="button" class="secondary" id="more-notes" hidden>加载更早记录</button>
+</section>
+<section><h2>你上传的文件</h2><ul id="received"><!--IN--></ul></section>
+<small>时间为 UTC+8　·　<a href="/tokyo/">刷新列表</a></small>
+<script src="/tokyo/upload.js"></script></html>

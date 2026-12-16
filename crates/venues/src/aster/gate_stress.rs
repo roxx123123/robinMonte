@@ -118,7 +118,7 @@ fn ten_workers_shared_quota_and_four_throttle_windows() {
         let stdout=BufReader::new(process.stdout.take().unwrap());
         Worker{process,stdout}
     }).collect();
-    assert_eq!(round(&mut workers, 100 * SEC, "orders").0, 240);
+    assert_eq!(round(&mut workers, 100 * SEC, "orders").0, 120);
     // Approximate the four observed first-to-last rejection spans (ms).
     // Hold a simulated outage through each span, then accept the first retry.
     for (index, span) in [89662, 98447, 59245, 9586].into_iter().enumerate() {
@@ -157,7 +157,7 @@ fn ten_workers_shared_quota_and_four_throttle_windows() {
             delays.push((at - base) / MS - span);
         }
         assert_eq!(round(&mut workers, now + SEC, "cancel"), (0, 0, 0));
-        assert_eq!(round(&mut workers, now + 2 * SEC, "orders").0, 240);
+        assert_eq!(round(&mut workers, now + 2 * SEC, "orders").0, 107);
         println!("outage_ms={span} probes={attempts} post_outage_dispatch_ms={delays:?}");
     }
     for w in &mut workers {

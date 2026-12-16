@@ -1692,7 +1692,7 @@ mod tests {
     }
 
     #[test]
-    fn aster_only_overlaps_two_outward_moves_and_cancels_a_dangerous_reversal() {
+    fn aster_coalesces_pending_amends_and_cancels_a_dangerous_reversal() {
         let mut params = sample_actor_params("Quoter:q1");
         params.instrument = InstrumentId::from("ASTER.TESTUSDTP");
         let quoter = Quoter::with_price_change_mode_and_post_only(
@@ -1701,7 +1701,7 @@ mod tests {
         for side in [Side::Buy, Side::Sell] {
             let sign = if side == Side::Buy { -1.0 } else { 1.0 };
             for (old, pending, amend, cancel) in [
-                (0., 0.01, true, false),
+                (0., 0.01, false, false),
                 (0.06, 0.05, false, false),
                 (0.03, 0.04, false, false),
                 (0.01, -0.02, false, true),

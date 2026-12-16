@@ -278,6 +278,14 @@ pub(crate) fn handle_http_client_with_bound_ip(
     }
     let can_save_layout = layout_path.is_some();
     let read_only = config.read_only || (config.trade_access.is_some() && !trading);
+    let files_entry = |page: &str| {
+        if std::env::var("MONTE_FILE_OWNER").ok().as_deref().is_some_and(|owner| !owner.is_empty() && Some(owner) == account) {
+            page.replacen(r#"<button class="theme-toggle""#, r#"<a class="view-toggle-btn" id="tokyo-files" href="/tokyo/" target="_blank" rel="noopener" style="display:inline-flex;align-items:center;text-decoration:none;white-space:nowrap;padding:0 7px">东京文件</a>
+    <button class="theme-toggle""#, 1)
+        } else {
+            page.to_owned()
+        }
+    };
     let trade_account = trade_access.map(|access| access.account.as_str());
     match request.path.as_str() {
         "/" | "/index.html" if config.ui_from_source => match index_html_from_source() {
@@ -285,14 +293,14 @@ pub(crate) fn handle_http_client_with_bound_ip(
                 &mut stream,
                 "200 OK",
                 "text/html; charset=utf-8",
-                render_index_html(
+                files_entry(&render_index_html(
                     &page,
                     read_only,
                     embedded_control_token,
                     can_save_layout,
                     trade_account,
                     &config.restart_units,
-                )
+                ))
                 .as_bytes(),
             ),
             Err(error) => send_response(
@@ -306,14 +314,14 @@ pub(crate) fn handle_http_client_with_bound_ip(
             &mut stream,
             "200 OK",
             "text/html; charset=utf-8",
-            render_index_html(
+            files_entry(&render_index_html(
                 &INDEX_HTML,
                 read_only,
                 embedded_control_token,
                 can_save_layout,
                 trade_account,
                 &config.restart_units,
-            )
+            ))
             .as_bytes(),
         ),
         "/state.json" => {
@@ -324,6 +332,20 @@ pub(crate) fn handle_http_client_with_bound_ip(
                 "application/json; charset=utf-8",
                 &body,
                 &cors_headers,
+            )
+        }
+        "/execution-latency" => {
+            let data = std::env::var_os("MONTE_EXECUTION_LATENCY_FILE")
+                .and_then(|path| std::fs::read(path).ok())
+                .filter(|bytes| bytes.len() <= 65536)
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .unwrap_or(serde_json::Value::Null);
+            send_response_with_headers(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                &serde_json::to_vec(&data)?,
+                &format!("{cors_headers}Cache-Control: no-store\r\n"),
             )
         }
         "/strategy-log" => {

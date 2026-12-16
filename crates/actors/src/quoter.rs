@@ -642,29 +642,15 @@ impl Quoter {
         }
 
         if self.aster_amend() && resting.status != ActorOrderStatus::Resting {
-            // Only a replacement with a live parent may be pipelined. Once
-            // both slots are busy, the next ack recomputes from the latest FV.
-            let can_pipeline = resting.status == ActorOrderStatus::PendingSubmit
-                && side_orders(ctx, side).count() == 2
-                && side_orders(ctx, side).any(|parent| {
-                    parent.status == ActorOrderStatus::PendingCancel
-                        && resting.parent_internal_order_id.as_ref() == Some(&parent.internal_order_id)
-                        && monte_core::venue_capabilities::aster_outward_chain(
-                            side, (parent.price, parent.quantity), (resting.price, resting.quantity),
-                            (desired_price, desired_quantity),
-                        )
-                });
-            if !can_pipeline {
-                // Never queue a stale target. Recompute when the child is
-                // acknowledged. A pending order through FV cannot wait.
-                if resting.status == ActorOrderStatus::PendingSubmit
-                    && resting.parent_internal_order_id.is_some()
-                    && edge_bps(side, resting.price, fair_value) <= 0.0
-                {
-                    self.cancel_side(ctx, side, intents);
-                }
-                return;
+            // One live amend per side. The next acknowledgement re-evaluates
+            // the latest target. Risk cancels never wait for an amend reply.
+            if resting.status == ActorOrderStatus::PendingSubmit
+                && resting.parent_internal_order_id.is_some()
+                && edge_bps(side, resting.price, fair_value) <= 0.0
+            {
+                self.cancel_side(ctx, side, intents);
             }
+            return;
         }
         let resting_edge_bps = edge_bps(side, resting.price, fair_value);
         let (cancel_outward_edge_bps, cancel_inward_edge_bps) =

@@ -170,7 +170,7 @@ impl Rest {
                 ("/fapi/v3/order", "POST") => Traffic::Submit,
                 ("/fapi/v3/order", "PUT") => Traffic::Inward,
                 ("/fapi/v3/positionSide/dual", _) => Traffic::Essential(30),
-                ("/fapi/v3/account" | "/fapi/v3/positionRisk", _) => Traffic::Essential(5),
+                ("/fapi/v3/account" | "/fapi/v3/positionRisk" | "/fapi/v3/userTrades", _) => Traffic::Essential(5),
                 _ => Traffic::Essential(1),
             });
             audit.0["traffic"] = json!(format!("{traffic:?}"));
@@ -219,6 +219,9 @@ impl Rest {
             let response = response?;
             let status = response.status();
             audit.headers(status, response.headers());
+            if let Some(gate) = &self.gate && let Err(e) = gate.feedback(response.headers()) {
+                eprintln!("Aster quota feedback unavailable: {e}");
+            }
             let retry_after = response
                 .headers()
                 .get(reqwest::header::RETRY_AFTER)

@@ -1521,3 +1521,10 @@ input:disabled, select:disabled { background: var(--nav-bg); color: var(--tertia
 .history-controls { padding: 8px 12px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .history-controls[hidden] { display: none; }
 .history-controls select { max-width: min(280px, 70vw); }
+
+.latency-toolbar { display: flex; align-items: center; gap: 14px; padding: 8px 12px; font-size: 12px; }
+.latency-grid { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+.latency-grid :is(td,th) { padding: 5px 12px; text-align: right; white-space: nowrap; }
+.latency-grid :is(td,th):first-child { text-align: left; }
+.latency-grid tbody tr:hover { background: var(--hover); }
+.latency-grid tr[data-total] { font-weight: 600; background: var(--hover); }

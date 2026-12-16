@@ -3365,3 +3365,65 @@ updatePanelVisibility();
 render();
 renderLog();
 renderChartPanel();
+
+function initExecutionLatency() {
+  const panel = document.getElementById("execution-latency");
+  if (!panel) return;
+  const windowSelect = document.getElementById("latency-window");
+  const rows = document.getElementById("latency-rows");
+  const age = document.getElementById("latency-age");
+  const stages = [
+    ["decision to ack", "Decision → confirmation", "决策至收到可匹配的订单确认，排除重复撤单等归属不明的记录"],
+    ["cancel to venue", "Cancel → venue", "撤单决策到交易所回报中的撤单时间，受两端时钟误差影响"],
+    ["quote to venue", "Quote → venue", "下单或 amend 决策到交易所确认时间，受两端时钟误差影响"],
+    ["recorder", "Feed → publish", "行情到达录制器至发出行情包"],
+    ["delivery", "Publish → strategy", "行情包传输至策略"],
+    ["decision", "Strategy → decision", "接收行情包到完成报价决策"],
+    ["enqueue", "Decision → queue", "决策到请求入队"],
+    ["queue", "Queue → send", "排队、签名与请求准备"],
+    ["REST", "REST round trip", "实际发送请求至收到完整响应，含交易所拒绝"],
+    ["submit", "Submit", "新订单 REST 耗时"],
+    ["amend", "Amend", "原生改单 REST 耗时"],
+    ["cancel", "Cancel", "撤单 REST 耗时"],
+    ["reply after REST", "Confirmation − REST", "负值表示订单确认先于 REST 返回"],
+    ["poll", "REST → poll", "仅含存在轮询时间戳的记录"],
+    ["poll to reply", "Poll → confirmation", "仅含轮询确认记录"],
+    ["apply", "Confirmation → apply", "收到事件到策略应用事件"],
+  ];
+  let pending = false;
+  async function update() {
+    if (!panel.open || pending || document.hidden) return;
+    pending = true;
+    try {
+      const response = await fetch("/execution-latency", { cache: "no-store", signal: AbortSignal.timeout(8000) });
+      if (!response.ok) throw new Error();
+      const data = await response.json();
+      const group = data?.[windowSelect.value];
+      if (!group || !Number.isFinite(data.updated)) throw new Error();
+      const time = new Date(data.updated).toLocaleTimeString("en-GB", { timeZone: "Asia/Singapore" });
+      age.textContent = (Date.now() - data.updated > 90000 ? "Stale · " : "Updated · ") + time;
+      const fragment = document.createDocumentFragment();
+      for (const [key, name, description] of stages) {
+        const values = group[key];
+        if (!values) continue;
+        const tr = document.createElement("tr");
+        if (key === "decision to ack") tr.dataset.total = "";
+        tr.insertCell().textContent = name;
+        tr.title = description;
+        for (const [i, value] of values.entries()) {
+          tr.insertCell().textContent = i === 0 ? value.toLocaleString("en-US") : value.toFixed(3);
+        }
+        fragment.appendChild(tr);
+      }
+      rows.replaceChildren(fragment);
+      if (!rows.children.length) age.textContent = "No samples · " + time;
+    } catch {
+      age.textContent = "Unavailable";
+      rows.replaceChildren();
+    } finally { pending = false; }
+  }
+  panel.addEventListener("toggle", update);
+  windowSelect.addEventListener("change", update);
+  window.setInterval(update, 30000);
+}
+initExecutionLatency();

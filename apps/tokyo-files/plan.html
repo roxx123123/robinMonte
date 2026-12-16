@@ -1,0 +1,43 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Aster 永续合约筛选与 Half Spread 测试方案 · 2026-12-16</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;max-width:940px;padding:4vw 5vw;color:#172f43;background:#f6f8fa;font:16px/1.72 system-ui,sans-serif}header,section{background:white;padding:clamp(18px,4vw,40px);margin:0 0 16px;border-radius:12px}header{border-top:6px solid #087e77}small,b,a{color:#076c66}h1,h2{line-height:1.35;margin:.5em 0}h1{font-size:clamp(24px,4vw,36px)}h2{font-size:21px}p{margin:10px 0}table{width:100%;border-collapse:collapse;font-size:15px}td,th{padding:10px 6px;text-align:left;vertical-align:top;border-bottom:1px solid #d8e3e9}td:first-child{width:28%;font-weight:600}th,.box{background:#edf6f5}.box{padding:12px 16px;border-radius:6px}a{display:inline-block;margin-right:16px}li{margin-bottom:6px}ol{padding-left:22px}footer{font-size:14px}@media print{body{padding:0;background:white;font-size:11pt}header,section{padding:8px;margin:0}tr,h2,.box{break-inside:avoid}h2{break-after:avoid}nav{display:none}table{font-size:10pt}}
+</style>
+<header><small>ASTER　/　研究方案　·　2026.12.16　·　待执行</small>
+<h1>全市场永续合约筛选与 Half Spread 测试</h1>
+<p>用过去 14 天的 Aster 公开成交和秒级盘口，找出哪些合约有持续的做市机会，以及哪些半价差值得进一步验证。全程离线计算，无需新增 Recorder 或接入 Binance。</p>
+<p class="box"><b>586 个合约　×　18 档半价差　×　2 种公允价　×　2 种成交假设</b><br>2026 年 12 月 2 日 11:00 至 12 月 16 日 11:00，按新加坡时间，含起点、不含终点。</p>
+<nav><a href="/tokyo/sent/aster-586.csv" download>下载合约清单 CSV</a><a href="/tokyo/sent/aster-plan.zip" download>下载离线文档包</a>浏览器打印可保存 PDF</nav></header>
+<section><h2>01　样本范围与数据来源</h2>
+<table><tr><th>检查项</th><th>截至 12 月 16 日的预查结果</th></tr>
+<tr><td>合约范围</td><td>按交易所当前状态筛选 TRADING 永续合约。USDT 555 个、USD1 26 个、USDC 3 个、U 2 个。已下架合约不在本次样本内。</td></tr>
+<tr><td>上市时间</td><td>579 个上市满 14 天。其余 7 个从上市时开始统计，单独列示。清单中 hours_max 为理论最长观测小时数。</td></tr>
+<tr><td>历史目录</td><td>成交匹配 586 个，订单簿匹配 585 个。ICNTUSDT 缺少订单簿目录，先保留成交统计。目录匹配只说明有该品种，逐小时完整性待核对。</td></tr>
+<tr><td>获取方式</td><td>优先使用 CryptoHFTData 的 Aster 小时文件。使用 Aster aggTrades 抽查和补成交缺口。BTC、ARB、STRK 已验证能回拉窗口起点的成交。缺失的盘口不使用成交价填补。</td></tr></table>
+<p>逐小时核对文件、交易时间、成交编号和盘口更新序号。盘口断档后须从有效快照恢复。缺失时段和确认无成交的时段分别记录。跨小时保留盘口状态和后续 60 秒价格，无法补齐时逐期限标记缺失。</p></section>
+<section><h2>02　先衡量公开成交质量</h2>
+<p>用深度快照和增量更新还原买一、卖一及数量。按交易所时间对齐，取每秒边界前最后一份有效盘口。相同时间无法确定先后时不把该更新用于当前报价。</p>
+<p><b>Midprice</b> =（买一价 + 卖一价）÷ 2<br>
+<b>Microprice</b> =（卖一价 × 买一量 + 买一价 × 卖一量）÷（买一量 + 卖一量）</p>
+<p class="box">Maker Markout（bps）= 方向 ×（未来公允价 − 成交价）÷ 成交价 × 10,000</p>
+<p>主动卖出对应做市买入，方向为 +1。主动买入对应做市卖出，方向为 −1。观察成交前 1 秒、成交前最近盘口，以及成交后 1、4、16、60 秒。16 秒为主要评价期限。按成交金额加权，另报有效样本量。聚合成交和逐笔成交分开计数。</p></section>
+<section><h2>03　模拟不同半价差的报价</h2>
+<p class="box"><b>Half Spread（bps）</b><br>0.5、1、1.5、2、2.5、3、3.5、4、4.5、5、6、7、8、10、12、15、20、30</p>
+<ol><li>每秒用两种公允价分别计算买价 FV × (1 − HS / 10,000) 和卖价 FV × (1 + HS / 10,000)。按最小价位向外取整，剔除会立即吃单的报价。记录实际档距和取整后重复的参数。</li>
+<li>在随后一秒内，主动卖出价低于或等于模拟买价，或主动买入价高于或等于模拟卖价，计为触及（Touch）。严格越过报价才计为穿透（Through）。两套结果独立计算。</li>
+<li>每侧每秒只取首笔符合条件的成交。模拟数量不超过该笔公开成交数量，单次名义金额上限为 100 USDT 等值。以模拟挂单价计算收益，避免把扫单更深处的价格算给自己。</li>
+<li>按计价币分榜。仅在有可靠 Aster 历史换算价时合并为 USDT，否则按 100 单位原计价币单列并注明。手续费单列，缺少费率时仅报告毛收益。</li></ol>
+<p><b>每小时理论收益</b> = Σ（模拟成交金额 × 16 秒 Markout ÷ 10,000 − 费用）÷ 有效观测小时。有效但无成交的时间也计入分母。</p>
+<p>秒级回放忽略排队、库存、实际改单和撤单延迟。触及与穿透用于检验结果对成交假设的敏感度，两者都无法保证实际成交。公开成交无法直接识别实盘 A、B、C 类别。</p></section>
+<section><h2>04　筛选与验证</h2>
+<p>前 10 天用于选参，12 月 12 日 11:00 起的后 4 天用于验证。训练样本的未来价格不得越过分界。每种公允价分别选参，在查看验证结果前固定参数。</p>
+<p>以穿透模型下的训练期每小时理论收益排序，同时检查相邻半价差、触及模型和每日表现。验证期报告同一参数的机会次数、16 秒收益、正收益天数、最差单日及样本覆盖率。保留 5 bps 作为统一对照。样本不足、盘口缺失和新上市合约单列，避免用少数成交推断持续盈利。</p>
+<table><tr><th>交付报表</th><th>主要内容</th></tr>
+<tr><td>01–03</td><td>全市场排名、半价差与 16 秒 Markout 热力图、每小时理论收益热力图</td></tr>
+<tr><td>04–06</td><td>逐日稳定性、原始公开成交质量、Midprice 与 Microprice 对比</td></tr>
+<tr><td>07–08</td><td>现有 10 个实盘合约在同一模型下的排名与 5 bps 对照、数据缺口与异常明细</td></tr></table></section>
+<section><h2>05　执行顺序与资源预算</h2>
+<p><b>第一步</b>　抽查高低成交量品种的文件大小、下载速度、字段与序号。以本地已有的 10 个合约做 24 小时交叉验证，核对方向、成交额、盘口与时间对齐。</p>
+<p><b>第二步</b>　按合约与小时分批下载。全量估计约 39.2 万个文件，按匿名每分钟 60 个文件估算，单下载限速下限约 109 小时。复核数据源实际配额后再排期。使用断点续传，校验并保存中间统计后释放临时文件，限制 CPU、带宽和磁盘占用。</p>
+<p><b>第三步</b>　完成全市场扫描和样本外验证，交付报表与参数清单。仅输出候选合约与待验证参数，不修改线上策略。</p></section>
+<footer>数据参考　<a href="https://asterdex.github.io/aster-api-website/futures/market-data/">Aster 市场数据接口</a><a href="https://www.cryptohftdata.com/datasets/aster-orderbook-data">CryptoHFTData 订单簿归档</a></footer></html>

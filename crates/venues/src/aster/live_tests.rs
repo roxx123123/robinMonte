@@ -644,6 +644,7 @@ fn run_cases(s: &mut Session) {
                 },
                 status: status.into(),
                 executed_qty: filled.into(),
+                trades: vec![],
             }),
         ));
         assert_eq!(status_result.is_ok(), ok);
@@ -1275,6 +1276,7 @@ async fn recover_private_stream(reset: bool) {
         let position = json!([{"symbol":"TESTUSDT","positionSide":"BOTH","positionAmt":"-2"}]);
         let ack = json!({"symbol":"TESTUSDT","clientOrderId":"old-client","orderId":7});
         let mut connected = false;
+        let mut connected_at = None;
         let mut canceled = false;
         let mut verified = false;
         let mut matched = false;
@@ -1305,6 +1307,7 @@ async fn recover_private_stream(reset: bool) {
                     }
                 }));
                 connected = true;
+                connected_at = Some(Instant::now());
             } else if line.starts_with("GET /fapi/v3/order?") {
                 assert!(canceled);
                 let mut state = ack.clone();
@@ -1320,6 +1323,7 @@ async fn recover_private_stream(reset: bool) {
                 reply(stream, "200 OK", position.clone()).await;
             } else if line.starts_with("GET /fapi/v3/openOrders?") {
                 assert!(matched);
+                assert!(connected_at.unwrap().elapsed() < Duration::from_secs(2));
                 let events = venue.poll();
                 assert!(events.iter().any(|e| matches!(e, OrderEvent::Expired { .. })));
                 assert!(events.iter().any(|e| matches!(e, OrderEvent::Rejected { reason: RejectReason::LocalDeferred(_), .. })));

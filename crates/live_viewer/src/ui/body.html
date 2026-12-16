@@ -26,6 +26,19 @@
     <h2 id="account-assets-heading">Account assets</h2>
     <div id="account-balances">Waiting for account data…</div>
   </section>
+  <details class="strategies-panel" id="execution-latency">
+    <summary>Execution latency · Aster <span class="strategy-count" id="latency-age"></span></summary>
+    <div class="latency-toolbar">
+      <label>Window <select id="latency-window"><option>5m</option><option>1h</option><option>24h</option></select></label>
+      <span>All strategies · ms · UTC+8</span>
+    </div>
+    <div class="strategy-grid-scroll">
+      <table class="latency-grid">
+        <thead><tr><th>Stage</th><th>Samples</th><th>P50</th><th>P90</th><th>P95</th><th>P99</th></tr></thead>
+        <tbody id="latency-rows"></tbody>
+      </table>
+    </div>
+  </details>
   <details class="strategies-panel" id="strategies-panel" open>
     <summary title="Collapse strategies"><svg class="strategies-chevron" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 5 7 7-7 7"/></svg>Strategies <span class="strategy-count" id="strategy-count"></span></summary>
     <div id="all-strategy-controls" role="group" aria-label="All strategies"></div>

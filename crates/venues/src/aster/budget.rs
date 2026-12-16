@@ -62,6 +62,16 @@ fn account(
     clock: impl FnOnce() -> u64,
     commit: bool,
 ) -> io::Result<bool> {
+    evaluate(path, traffic, clock, commit, &mut false)
+}
+
+fn evaluate(
+    path: &Path,
+    traffic: Traffic,
+    clock: impl FnOnce() -> u64,
+    commit: bool,
+    scarce: &mut bool,
+) -> io::Result<bool> {
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -84,6 +94,7 @@ fn account(
     let get = |i: usize| u64::from_le_bytes(data[i..i + 8].try_into().unwrap());
     let mut orders10 = 0;
     let mut orders60 = 0;
+    let mut burst_weight = 0;
     let cancel_count = |i: usize| u64::from_le_bytes(cancels[i * 8..i * 8 + 8].try_into().unwrap());
     let mut deletes = 0;
     let mut weight = 0;
@@ -91,6 +102,7 @@ fn account(
         let age = second.saturating_sub(get(i));
         if age <= 10 {
             orders10 += get(i + 8);
+            burst_weight += get(i + 16);
         }
         if age <= 60 {
             orders60 += get(i + 8);
@@ -126,6 +138,16 @@ fn account(
             (0, cost)
         }
         _ => {
+            // Sliding host pressure includes DELETEs and reads. Exchange
+            // minute counters alone can reset halfway through a burst.
+            let (short, long) = match traffic {
+                Traffic::Inward => (100, 600),
+                Traffic::Submit => (120, 700),
+                _ => (150, 780),
+            };
+            if burst_weight >= short || weight >= long {
+                return Ok(false);
+            }
             let at = |pct: u64| {
                 orders10 * 100 >= 300 * pct
                     || orders60 * 100 >= 1200 * pct
@@ -134,7 +156,8 @@ fn account(
             // Reserve room for a burst of cancellations before quote traffic
             // reaches its hard cap. A DELETE consumes weight but is not a PUT.
             let inward = traffic == Traffic::Inward;
-            let conserve = at(60) || orders60.saturating_add(deletes) >= 720;
+            let conserve = weight >= 480 || burst_weight >= 80;
+            *scarce = inward && conserve;
             if now < get(0)
                 || at(90)
                 || (traffic != Traffic::Outward && at(80))
@@ -190,7 +213,7 @@ mod tests {
                     .into_iter()
                     .map(|w| w.join().unwrap())
                     .sum::<usize>(),
-                240
+                120
             );
         });
         assert!(!send(Inward, 100000));
@@ -200,24 +223,23 @@ mod tests {
         assert!(!send(Outward, 110000));
         assert!(send(Essential(1), 110000));
         assert!(send(Outward, 111000));
-        for j in 1..=3 {
-            for _ in 0..200 {
+        for j in 1..=4 {
+            for _ in 0..110 {
                 assert!(send(Submit, 100000 + 11000 * j));
             }
         }
-        assert!(send(Inward, 133000));
-        assert!(!send(Inward, 133100));
-        assert!(send(Inward, 133200));
-        for _ in 0..87 {
-            assert!(send(Submit, 144000));
-        }
-        assert!(!send(Submit, 144000));
-        assert!(send(Outward, 144000));
-        assert!(send(Essential(2160), 210000));
-        assert!(!send(Outward, 210000));
-        assert!(send(Cooldown(280_000_000_000), 210000));
+        // Cancel and read weight count even without adding an order.
+        for _ in 0..8 { assert!(send(Cancel, 155000)); }
+        assert!(!send(Inward, 155000));
+        for _ in 0..100 { assert!(send(Submit, 155000)); }
+        assert!(!send(Submit, 155000));
+        assert!(send(Outward, 155000));
+        assert!(send(Urgent, 155000));
+        assert!(send(Essential(2160), 220000));
+        assert!(!send(Outward, 220000));
+        assert!(send(Cooldown(281_000_000_000), 220000));
         assert!(!send(Submit, 275000));
-        assert!(send(Submit, 280000));
+        assert!(send(Submit, 281000));
         std::fs::remove_file(p).unwrap();
     }
 }
@@ -230,12 +252,12 @@ fn independent_reserves_and_no_double_charge() {
         now_timestamp_ns()
     ));
     let send = |t, commit| account(&p, t, || 100_000_000_000, commit).unwrap();
-    for _ in 0..240 {
+    for _ in 0..120 {
         assert!(send(Traffic::Submit, false));
         assert!(send(Traffic::Submit, true));
     }
     assert!(!send(Traffic::Submit, false));
-    assert!(send(Traffic::Essential(1980), true));
+    assert!(send(Traffic::Essential(2100), true));
     assert!(!send(Traffic::Essential(1), true));
     for _ in 0..180 {
         assert!(send(Traffic::Urgent, true));
@@ -256,7 +278,7 @@ fn combined_pressure_only_paces_inward() {
     use Traffic::*;
     let p = std::env::temp_dir().join(format!("combined-{}-{}", std::process::id(), now_timestamp_ns()));
     let send = |t, ms: u64| account(&p, t, || ms * 1_000_000, true).unwrap();
-    for _ in 0..719 {assert!(send(Cancel,100000));}
+    for _ in 0..80 {assert!(send(Cancel,100000));}
     assert!(send(Inward,100000));
     assert!(!send(Inward,100001));
     for t in [Outward, Urgent, Cancel, Essential(1)] {assert!(send(t,100001));}

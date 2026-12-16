@@ -63,6 +63,24 @@ impl PositionGuard {
     }
 }
 
+pub(super) async fn terminal_state(
+    rest: &Rest, symbol: &str, client: &str, id: u64, known: f64,
+) -> Result<OrderStatusReply, RestError> {
+    let mut state: OrderStatusReply = rest.get_checked(ORDER_PATH, &[
+        ("symbol", symbol), ("origClientOrderId", client),
+    ]).await?;
+    if state.order.order_id == id && id != 0 && state.order.client_order_id == client
+        && state.order.symbol == symbol
+        && matches!(state.status.as_str(), "FILLED" | "CANCELED" | "EXPIRED" | "EXPIRED_IN_MATCH")
+        && state.executed_qty.parse::<f64>().is_ok_and(|q| q > known + 1e-9)
+    {
+        state.trades = rest.get_checked("/fapi/v3/userTrades", &[
+            ("symbol", symbol), ("orderId", &id.to_string()),
+        ]).await?;
+    }
+    Ok(state)
+}
+
 pub(super) async fn check_position(
     rest: &Rest,
     symbol: &str,
@@ -104,7 +122,14 @@ pub(super) async fn reconnect(rest: Arc<Rest>, base: String) -> Socket {
     loop {
         tokio::time::sleep(delay).await;
         match open_stream(&rest, &base).await {
-            Ok(socket) => return socket,
+            Ok(mut socket) => {
+                // Request a fresh frame without waiting for the periodic ping.
+                if matches!(tokio::time::timeout(Duration::from_secs(1),
+                    socket.send(Message::Ping(Vec::new().into()))).await, Ok(Ok(()))) {
+                    return socket;
+                }
+                delay = (delay * 2).min(Duration::from_secs(30));
+            }
             Err(error) => {
                 delay = (delay * 2)
                     .min(Duration::from_secs(30))

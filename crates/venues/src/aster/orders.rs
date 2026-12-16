@@ -2,6 +2,9 @@ use crate::worker::{Stamp, VenueEvent, WorkerOutput, now_timestamp_ns};
 use monte_core::{InternalOrderId, Side, VenueOrderId};
 use monte_execution::{FillLiquidity, OrderEvent, SubmitOrderRequest};
 use serde::Deserialize;
+#[path = "recovered_trades.rs"]
+mod recovered_trades;
+pub(super) use recovered_trades::Trade;
 use std::collections::{HashSet, VecDeque};
 use std::time::Instant;
 
